@@ -55,8 +55,12 @@ const MENU: Button[][] = [
   ["Status", "Master"],
 ];
 
-async function say(text: string, rows: Button[][] | undefined = MENU) {
-  const markup = rows ? { reply_markup: keys(rows) } : {};
+const PASTE = Symbol("paste");
+
+async function say(text: string, rows: Button[][] | typeof PASTE | undefined = MENU) {
+  const markup = rows === PASTE
+    ? { reply_markup: { force_reply: true, input_field_placeholder: "Cole o CA do token aqui" } }
+    : rows ? { reply_markup: keys(rows) } : {};
   try {
     return await call("sendMessage", {
       chat_id: CHAT, text, parse_mode: "HTML", disable_web_page_preview: true, ...markup,
@@ -120,8 +124,8 @@ async function showToken() {
   const mint = currentMint();
   return say(
     `<b>Token</b>\n${mint ? `<code>${mint}</code>` : "nenhum definido"}\n\n` +
-    "Cole aqui o endereço do token (CA) ou o link da pump.fun.",
-    [["Comprar", "Menu"]],
+    "⬇️ Cole o endereço do token (CA) ou o link da pump.fun na caixa abaixo e envie.",
+    PASTE,
   );
 }
 
