@@ -1,21 +1,37 @@
-import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from "@solana/web3.js";
+import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, type TransactionInstruction } from "@solana/web3.js";
 import { createCloseAccountInstruction, getAssociatedTokenAddress } from "@solana/spl-token";
 import bs58 from "bs58";
 import { conn, sleep } from "./lib.js";
-import { buy, requireMint, sell } from "./pump.js";
+import { buy, curveStatus, requireMint, sell } from "./pump.js";
 import { CFG, LIVE } from "./config.js";
 import { assertMainnet, prepareTransaction, recoverTransfers, submitTransaction } from "./transfers.js";
 import { distributeFunding } from "./funding.js";
 import { loadFarm, loadFunding, listWallets, requireMasterAddress, walletSecret } from "./wallet-store.js";
 
 const RENT = 2_039_280;
+const ATA_COST = RENT / LAMPORTS_PER_SOL;
+const DUST = 5_000;
 
+// Ponto único de acesso à pump.fun. O teste falso troca estas funções.
+export const chain = { buy, sell, curveStatus };
+
+export type Tick = (msg: string) => Promise<void> | void;
 export type Balance = { pubkey: string; sol: number };
+
+let stopRequested = false;
+export const requestStop = () => { stopRequested = true; };
+const stopped = () => stopRequested;
 
 export const operational = () =>
   listWallets().filter((w: any) => w.label === "bot").map((w: any) => w.pubkey as string);
 
 const keyOf = (pubkey: string) => Keypair.fromSecretKey(bs58.decode(walletSecret(pubkey)));
+const errText = (e: any) => String(e?.message ?? e);
+
+async function begin() {
+  stopRequested = false;
+  if (LIVE) await assertMainnet(conn);
+}
 
 export async function balances() {
   const all = operational();
@@ -29,82 +45,53 @@ export async function balances() {
   return { rows, total: rows.reduce((s, r) => s + r.sol, 0) };
 }
 
-export async function sellRest(onTick?: (msg: string) => Promise<void> | void) {
+async function tokenAmount(owner: PublicKey, mint: PublicKey) {
+  const ata = await getAssociatedTokenAddress(mint, owner);
+  const b = await conn.getTokenAccountBalance(ata).catch(() => null);
+  return { ata, amount: b ? BigInt(b.value.amount) : 0n };
+}
+
+export async function holdings() {
+  const mint = requireMint();
+  let wallets = 0;
+  let total = 0n;
+  for (const pubkey of operational()) {
+    const { amount } = await tokenAmount(new PublicKey(pubkey), mint);
+    if (amount > 0n) { wallets++; total += amount; }
+  }
+  return { wallets, total };
+}
+
+// ---------- vender ----------
+
+export async function sellPct(pct: number, onTick?: Tick) {
+  if (!(pct > 0 && pct <= 1)) throw new Error("Percentual de venda inválido");
   const mint = requireMint();
   const all = operational();
-  let sold = 0;
-  let failed = 0;
-  let lastError = "";
-  if (LIVE) await assertMainnet(conn);
+  let sold = 0, failed = 0, lastError = "";
+  await begin();
   for (const pubkey of all) {
+    if (stopped()) break;
     const w = keyOf(pubkey);
-    const ata = await getAssociatedTokenAddress(mint, w.publicKey);
-    const b = await conn.getTokenAccountBalance(ata).catch(() => null);
-    if (!b || !Number(b.value.amount)) continue;
+    const { amount: held } = await tokenAmount(w.publicKey, mint);
+    const amount = pct >= 1 ? held : (held * BigInt(Math.round(pct * 10_000))) / 10_000n;
+    if (amount <= 0n) continue;
     try {
-      await sell(w, BigInt(b.value.amount));
+      await chain.sell(w, amount);
       sold++;
-      if (onTick && sold % 5 === 0) await onTick(`${sold}/${all.length}`);
-    } catch (e: any) {
+      if (onTick && sold % 5 === 0) await onTick(`vendidas ${sold}`);
+    } catch (e) {
       failed++;
-      lastError = e?.message ?? String(e);
+      lastError = errText(e);
     }
     await sleep(400);
   }
-  return { sold, failed, lastError };
+  return { sold, failed, lastError, stopped: stopped() };
 }
 
-export async function sweepToMaster(onTick?: (msg: string) => Promise<void> | void) {
-  const mint = requireMint();
-  const master = requireMasterAddress();
-  const funding = loadFunding();
-  const all = operational();
-  let moved = 0;
-  let failed = 0;
-  let lamports = 0;
-  let lastError = "";
-  if (LIVE) {
-    await assertMainnet(conn);
-    await recoverTransfers(conn);
-  }
+export const sellRest = (onTick?: Tick) => sellPct(1, onTick);
 
-  for (const pubkey of all) {
-    const w = keyOf(pubkey);
-    const ixs = [];
-    const ata = await getAssociatedTokenAddress(mint, w.publicKey);
-    const closing = Boolean(await conn.getAccountInfo(ata));
-    if (closing) ixs.push(createCloseAccountInstruction(ata, w.publicKey, w.publicKey));
-
-    const bal = await conn.getBalance(w.publicKey);
-    const amount = bal + (closing ? RENT : 0);
-    if (amount > 5_000) {
-      ixs.push(SystemProgram.transfer({ fromPubkey: w.publicKey, toPubkey: master, lamports: amount }));
-    }
-    if (!ixs.length) continue;
-
-    if (!LIVE) {
-      moved++;
-      lamports += amount;
-      continue;
-    }
-
-    try {
-      const prepared = await prepareTransaction(conn, funding.publicKey, ixs);
-      await submitTransaction(conn, prepared, w, funding,
-        { operation: "sweep", destination: master, amount });
-      moved++;
-      lamports += amount;
-      if (onTick && moved % 5 === 0) await onTick(`${moved}/${all.length}`);
-    } catch (e: any) {
-      failed++;
-      lastError = e?.message ?? String(e);
-    }
-    await sleep(250);
-  }
-  return { moved, failed, sol: lamports / LAMPORTS_PER_SOL, lastError };
-}
-
-const ATA_COST = RENT / LAMPORTS_PER_SOL;
+// ---------- comprar ----------
 
 export async function buyPlan(sol: number) {
   const mint = requireMint();
@@ -118,25 +105,102 @@ export async function buyPlan(sol: number) {
   return { ready, skipped: rows.length - ready.length, total: ready.length * sol };
 }
 
-export async function buyAll(sol: number, onTick?: (msg: string) => Promise<void> | void) {
+export async function buyAll(sol: number, onTick?: Tick) {
   const { ready, skipped } = await buyPlan(sol);
-  let bought = 0;
-  let failed = 0;
-  let lastError = "";
-  if (LIVE) await assertMainnet(conn);
+  let bought = 0, failed = 0, lastError = "";
+  await begin();
   for (const pubkey of ready) {
+    if (stopped()) break;
     try {
-      await buy(keyOf(pubkey), sol);
+      await chain.buy(keyOf(pubkey), sol);
       bought++;
-      if (onTick && bought % 5 === 0) await onTick(`${bought}/${ready.length}`);
-    } catch (e: any) {
+      if (onTick && bought % 5 === 0) await onTick(`compradas ${bought}/${ready.length}`);
+    } catch (e) {
       failed++;
-      lastError = e?.message ?? String(e);
+      lastError = errText(e);
     }
     await sleep(400);
   }
-  return { bought, failed, skipped, sol: bought * sol, lastError };
+  return { bought, failed, skipped, sol: bought * sol, lastError, stopped: stopped() };
 }
+
+// ---------- sacar ----------
+
+async function sweepOne(w: Keypair, mint: PublicKey | null, master: PublicKey, funding: Keypair) {
+  const ixs: TransactionInstruction[] = [];
+  let lamports = 0;
+  let tokensLeft = false;
+  if (mint) {
+    const { ata, amount } = await tokenAmount(w.publicKey, mint);
+    const info = await conn.getAccountInfo(ata);
+    if (info && amount === 0n) {
+      ixs.push(createCloseAccountInstruction(ata, w.publicKey, w.publicKey));
+      lamports += info.lamports;
+    } else if (amount > 0n) {
+      tokensLeft = true;
+    }
+  }
+  lamports += await conn.getBalance(w.publicKey);
+  // Carteira que ainda tem token guarda o SOL da taxa para conseguir vender depois.
+  if (tokensLeft) lamports -= Math.round(CFG.feeReserve * LAMPORTS_PER_SOL);
+  if (lamports <= DUST) return { lamports: 0, tokensLeft, sent: false };
+  ixs.push(SystemProgram.transfer({ fromPubkey: w.publicKey, toPubkey: master, lamports }));
+  if (LIVE) {
+    const prepared = await prepareTransaction(conn, funding.publicKey, ixs);
+    await submitTransaction(conn, prepared, w, funding, { operation: "sweep", destination: master, amount: lamports });
+  }
+  return { lamports, tokensLeft, sent: true };
+}
+
+export async function sweepToMaster(onTick?: Tick, includeFunding = false) {
+  let mint: PublicKey | null = null;
+  try { mint = requireMint(); } catch {}
+  const master = requireMasterAddress();
+  const funding = loadFunding();
+  let moved = 0, failed = 0, lamports = 0, tokensLeft = 0, lastError = "";
+  await begin();
+  if (LIVE) await recoverTransfers(conn);
+
+  for (const pubkey of operational()) {
+    if (stopped()) break;
+    try {
+      const r = await sweepOne(keyOf(pubkey), mint, master, funding);
+      if (r.tokensLeft) tokensLeft++;
+      if (!r.sent) continue;
+      moved++;
+      lamports += r.lamports;
+      if (onTick && moved % 5 === 0) await onTick(`recolhidas ${moved}`);
+    } catch (e) {
+      failed++;
+      lastError = errText(e);
+    }
+    await sleep(250);
+  }
+
+  if (includeFunding && !stopped()) {
+    try {
+      const bal = await conn.getBalance(funding.publicKey);
+      const probe = await prepareTransaction(conn, funding.publicKey,
+        [SystemProgram.transfer({ fromPubkey: funding.publicKey, toPubkey: master, lamports: Math.max(bal, 1) })]);
+      const amount = bal - probe.fee;
+      if (amount > DUST) {
+        if (LIVE) {
+          const tx = await prepareTransaction(conn, funding.publicKey,
+            [SystemProgram.transfer({ fromPubkey: funding.publicKey, toPubkey: master, lamports: amount })]);
+          await submitTransaction(conn, tx, funding, funding, { operation: "sweep", destination: master, amount });
+        }
+        moved++;
+        lamports += amount;
+      }
+    } catch (e) {
+      failed++;
+      lastError = errText(e);
+    }
+  }
+  return { moved, failed, sol: lamports / LAMPORTS_PER_SOL, tokensLeft, lastError, stopped: stopped() };
+}
+
+// ---------- abastecer ----------
 
 export const fundingAddress = () => loadFunding().publicKey;
 
@@ -151,7 +215,7 @@ async function runFunding(perWallet: number, live: boolean) {
   const farm = loadFarm(CFG.wallets).map((k) => k.publicKey);
   let quote: FundQuote = { balance: 0, deficit: 0, fee: 0, reserve: 0 };
   const signatures: string[] = [];
-  if (live) await assertMainnet(conn);
+  if (live) await begin();
   await distributeFunding(conn, funding, farm, {
     live,
     targetLamports: Math.round(perWallet * LAMPORTS_PER_SOL),
