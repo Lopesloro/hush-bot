@@ -71,7 +71,7 @@ export async function buy(w: Keypair, sol: number, slippagePct = CFG.slippagePct
   return send(w, ix);
 }
 
-export async function sell(w: Keypair, amount: bigint) {
+export async function sell(w: Keypair, amount: bigint, slippagePct = CFG.slippagePct * 1.6) {
   const mint = requireMint();
   const [{ global, feeConfig }, st] = await Promise.all([
     meta(),
@@ -92,7 +92,7 @@ export async function sell(w: Keypair, amount: bigint) {
       bondingCurve: st.bondingCurve,
       amount: amt,
     }),
-    slippage: CFG.slippagePct * 1.6,
+    slippage: slippagePct,
     tokenProgram: TOKEN_PROGRAM_ID,
     mayhemMode: false,
   });

@@ -43,6 +43,7 @@ const tokens = new Map<string, bigint>();
 const statuses = new Map<string, any>();
 const failBuy = new Set<string>();
 const failSell = new Set<string>();
+const failSellOnce = new Set<string>();
 const get = (k: string) => lam.get(k) ?? 0;
 function setLam(k: string, v: number) {
   if (v < 0) throw new Error(`saldo insuficiente em ${k.slice(0, 6)}`);
@@ -119,6 +120,7 @@ chain.buy = async (w: Keypair, sol: number) => {
 chain.sell = async (w: Keypair, amount: bigint) => {
   const me = w.publicKey.toBase58();
   if (failSell.has(me)) throw new Error("curva ocupada (falso)");
+  if (failSellOnce.delete(me)) throw new Error("slippage na venda (falso)");
   const ata = (await getAssociatedTokenAddress(ACTIVE, w.publicKey)).toBase58();
   const held = tokens.get(ata) ?? 0n;
   if (amount > held) throw new Error("venda maior que o saldo");
@@ -261,6 +263,56 @@ await step("Vender resto depois do Sacar: 1 falha com motivo, resto vende", asyn
   await msg("sell:100"); has(await msg("Confirmar"), /Vendido 100% em 1 carteiras/);
   for (const a of await atas()) assert.ok((tokens.get(a) ?? 0n) === 0n);
   has(await msg("sell:100"), /Nenhuma carteira tem esse token/);
+});
+const bigShown = () => sent.some((s) => s.markup?.keyboard?.[0]?.[0]?.text === "VENDER TUDO" && s.markup.keyboard.length === 1);
+const bigRemoved = () => sent.some((s) => s.markup?.remove_keyboard === true);
+const held = async () => (await atas()).reduce((n, a) => n + ((tokens.get(a) ?? 0n) > 0n ? 1 : 0), 0);
+await step("depois de comprar aparece o botão grande VENDER TUDO", async () => {
+  for (const w of wallets()) lam.set(w, 30_000_000);
+  await msg("comprar 0.01");
+  has(await msg("Confirmar"), /Comprado 0\.4000 SOL em 40 carteiras/);
+  assert.ok(bigShown(), "botão grande não apareceu");
+});
+await step("Status com token nas carteiras mostra o botão grande", async () => {
+  await msg("Status");
+  assert.ok(bigShown());
+});
+await step("VENDER TUDO vende 100% sem confirmação e repete a que falhou", async () => {
+  failSellOnce.add(wallets()[7]);
+  const out = await msg("VENDER TUDO");
+  has(out, /Vendido 100% em 40 carteiras\.\nAgora use Sacar/);
+  assert.ok(!/Confirmar/.test(out) && !/falhas/.test(out), out);
+  assert.equal(await held(), 0);
+  assert.ok(bigRemoved(), "botão grande não saiu depois de vender");
+});
+await step("VENDER TUDO durante a compra para a compra e vende o que entrou", async () => {
+  for (const w of wallets()) lam.set(w, 30_000_000);
+  await msg("comprar 0.01");
+  sent.length = 0;
+  const run = tg.processUpdate({ update_id: ++id, message: { from: { id: 42 }, text: "Confirmar" } });
+  await new Promise((r) => setTimeout(r, 500));
+  await tg.processUpdate({ update_id: ++id, message: { from: { id: 42 }, text: "VENDER TUDO" } });
+  await run; await tg.jobIdle();
+  const out = sent.map((s) => s.text).join("\n");
+  has(out, /Parando <b>Comprar<\/b>/);
+  has(out, /Comprado 0\.2000 SOL em 20 carteiras[\s\S]*interrompido pelo Parar/);
+  has(out, /Vendido 100% em 20 carteiras/);
+  assert.equal(await held(), 0);
+});
+await step("VENDER TUDO sem token nas carteiras", async () => {
+  has(await msg("vender tudo"), /Nada para vender/);
+  assert.ok(bigRemoved());
+});
+await step("VENDER TUDO com 1 carteira sempre falhando avisa e mantém o botão", async () => {
+  for (const w of wallets()) lam.set(w, 30_000_000);
+  await msg("comprar 0.01"); await msg("Confirmar");
+  failSell.add(wallets()[2]);
+  const out = await msg("VENDER TUDO");
+  failSell.clear();
+  has(out, /Vendido 100% em 39 carteiras[\s\S]*1 falhas · último erro: curva ocupada[\s\S]*1 carteiras ainda com token: toque VENDER TUDO/);
+  assert.ok(!bigRemoved());
+  has(await msg("VENDER TUDO"), /Vendido 100% em 1 carteiras/);
+  assert.equal(await held(), 0);
 });
 await step("Saldo e Carteiras", async () => {
   has(await msg("Saldo"), /principal <b>[\d.]+ SOL[\s\S]*em 40/);

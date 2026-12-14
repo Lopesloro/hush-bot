@@ -67,26 +67,39 @@ export async function holdings() {
 export async function sellPct(pct: number, onTick?: Tick) {
   if (!(pct > 0 && pct <= 1)) throw new Error("Percentual de venda inválido");
   const mint = requireMint();
-  const all = operational();
-  let sold = 0, failed = 0, lastError = "";
+  let todo = operational();
+  let sold = 0, lastError = "";
   await begin();
-  for (const pubkey of all) {
-    if (stopped()) break;
-    const w = keyOf(pubkey);
-    const { amount: held } = await tokenAmount(w.publicKey, mint);
-    const amount = pct >= 1 ? held : (held * BigInt(Math.round(pct * 10_000))) / 10_000n;
-    if (amount <= 0n) continue;
-    try {
-      await chain.sell(w, amount);
-      sold++;
-      if (onTick && sold % 5 === 0) await onTick(`vendidas ${sold}`);
-    } catch (e) {
-      failed++;
-      lastError = errText(e);
-    }
-    await sleep(400);
+  // Vende em paralelo (até CFG.sellConcurrency) e repete as que falharam, com saldo relido, até CFG.sellPasses vezes.
+  // Venda parcial não repete: se a 1ª tentativa entrou mas deu erro na confirmação, repetir venderia duas vezes.
+  const passes = pct >= 1 ? CFG.sellPasses : 1;
+  for (let pass = 0; pass < passes && todo.length && !stopped(); pass++) {
+    const failedNow: string[] = [];
+    let next = 0;
+    const worker = async () => {
+      while (!stopped()) {
+        const pubkey = todo[next++];
+        if (!pubkey) return;
+        const w = keyOf(pubkey);
+        try {
+          const { amount: held } = await tokenAmount(w.publicKey, mint);
+          const amount = pct >= 1 ? held : (held * BigInt(Math.round(pct * 10_000))) / 10_000n;
+          if (amount <= 0n) continue;
+          await chain.sell(w, amount, CFG.sellSlippagePct);
+          sold++;
+          if (onTick && sold % 10 === 0) await onTick(`vendidas ${sold}`);
+        } catch (e) {
+          failedNow.push(pubkey);
+          lastError = errText(e);
+        }
+        await sleep(150);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CFG.sellConcurrency, todo.length) }, worker));
+    todo = failedNow;
+    if (todo.length && pass + 1 < passes) await sleep(1500);
   }
-  return { sold, failed, lastError, stopped: stopped() };
+  return { sold, failed: todo.length, lastError: todo.length ? lastError : "", stopped: stopped() };
 }
 
 export const sellRest = (onTick?: Tick) => sellPct(1, onTick);

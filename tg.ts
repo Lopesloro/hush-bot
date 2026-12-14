@@ -69,11 +69,19 @@ export const MENU: Button[][] = [
 ];
 
 const PASTE = Symbol("paste");
+const BIG = Symbol("big");      // teclado com um único botão VENDER TUDO ocupando a área do teclado
+const NO_BIG = Symbol("nobig"); // tira o botão grande
+export const SELL_ALL = "VENDER TUDO";
 
-async function say(text: string, rows: Button[][] | typeof PASTE | undefined = MENU) {
-  const markup = rows === PASTE
-    ? { reply_markup: { force_reply: true, input_field_placeholder: "Cole o CA do token aqui" } }
-    : rows ? { reply_markup: keys(rows) } : {};
+function markupFor(rows: Button[][] | typeof PASTE | typeof BIG | typeof NO_BIG | undefined) {
+  if (rows === PASTE) return { reply_markup: { force_reply: true, input_field_placeholder: "Cole o CA do token aqui" } };
+  if (rows === BIG) return { reply_markup: { keyboard: [[{ text: SELL_ALL }]], resize_keyboard: false, is_persistent: true } };
+  if (rows === NO_BIG) return { reply_markup: { remove_keyboard: true } };
+  return rows ? { reply_markup: keys(rows) } : {};
+}
+
+async function say(text: string, rows: Button[][] | typeof PASTE | typeof BIG | typeof NO_BIG | undefined = MENU) {
+  const markup = markupFor(rows);
   try {
     return await call("sendMessage", {
       chat_id: CHAT, text, parse_mode: "HTML", disable_web_page_preview: true, ...markup,
@@ -228,11 +236,40 @@ async function askBuy(sol: number) {
 
 const doBuy = (sol: number) => runJob("Comprar", async () => {
   const r = await buyAll(sol, tick);
+  if (r.bought) await showSellAll();
   return `${LIVE ? "Comprado" : "Simulação:"} ${fmt(r.sol)} SOL em ${r.bought} carteiras` +
     (r.skipped ? ` · ${r.skipped} sem saldo` : "") + failures(r.failed, r.lastError) + stoppedNote(r.stopped);
 });
 
 // ---------- vender ----------
+
+async function showSellAll() {
+  await say(`Token comprado. Toque <b>${SELL_ALL}</b> para vender 100% de todas as carteiras na hora, sem confirmação.`, BIG)
+    .catch((e) => log("botão grande:", e.message));
+}
+
+// Botão grande: vende 100% sem confirmar. Se houver compra/venda rodando, para ela e vende em seguida.
+async function sellAllNow() {
+  pending = null;
+  if (!currentMint()) return showToken();
+  if (job?.name === "Vender tudo") return say("Já está vendendo tudo. Espere terminar.", undefined);
+  if (job) {
+    await say(`Parando <b>${job.name}</b> para vender tudo…`, undefined);
+    requestStop();
+    await jobIdle();
+  }
+  const h = await holdings();
+  if (!h.wallets) return say("Nenhuma carteira tem o token. Nada para vender.", NO_BIG);
+  // Sem return: o loop do Telegram não espera a venda, então o Parar continua funcionando.
+  void runJob("Vender tudo", async () => {
+    const r = await sellPct(1, tick);
+    const left = (await holdings()).wallets;
+    if (!left) await say("Tudo vendido.", NO_BIG).catch(() => {});
+    return `${LIVE ? "Vendido" : "Simulação: vendido"} 100% em ${r.sold} carteiras.` +
+      failures(r.failed, r.lastError) + stoppedNote(r.stopped) +
+      (left ? `\n${left} carteiras ainda com token: toque ${SELL_ALL} de novo.` : "\nAgora use Sacar.");
+  });
+}
 
 async function askSellSize() {
   if (!currentMint()) return showToken();
@@ -314,7 +351,7 @@ async function showStatus() {
     `principal ${fmt(await fundingBalance())} SOL\ncarteiras ${fmt(b.total)} SOL em ${b.rows.length}\n` +
     `master <code>${requireMasterAddress().toBase58()}</code>` +
     (PUBLIC_RPC ? "\n⚠️ RPC pública: coloque RPC= no .env.telegram" : ""),
-  );
+  ).then(async (r) => { if (h?.wallets) await showSellAll(); return r; });
 }
 
 // ---------- roteamento ----------
@@ -330,6 +367,7 @@ export async function handle(text: string) {
   if (lower.startsWith("sell:")) return askSell(parseNum(lower.slice(5)));
   if (lower.startsWith("sweep:")) return askSweep(lower === "sweep:all");
   if (lower === "vender resto") return askSell(100);
+  if (lower === "vender tudo" || lower === "sellall") return sellAllNow();
 
   switch (cmd) {
     case "/start": case "/menu": case "menu":
@@ -430,5 +468,6 @@ if (process.argv[1]?.endsWith("tg.ts")) {
   boot();
   log(`tg pronto · ${LIVE ? "REAL" : "simulação"} · rpc ${CFG.rpc.replace(/api-key=[^&]+/, "api-key=***")}`);
   await say(`HUSH online · ${mode()}\ntoken <code>${currentMint() ?? "—"}</code>`).catch((e) => log("aviso inicial:", e.message));
+  if (currentMint()) await holdings().then(async (h) => { if (h.wallets) await showSellAll(); }).catch((e) => log("holdings inicial:", e.message));
   await loop();
 }
