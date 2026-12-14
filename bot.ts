@@ -1,12 +1,15 @@
 import { Keypair } from "@solana/web3.js";
 import { getAssociatedTokenAddress } from "@solana/spl-token";
 import { CFG, LIVE } from "./config.js";
-import { conn, loadFarm, sleep, rand, randInt, chance, log } from "./lib.js";
-import { buy, sell, MINT } from "./pump.js";
+import { conn, sleep, rand, randInt, chance, log } from "./lib.js";
+import { buy, sell, requireMint } from "./pump.js";
 import { record } from "./risk.js";
 
-const farm = loadFarm(CFG.wallets);
-const busy = new Set<string>();
+import { lockWalletOperations } from "./db.js";
+import { loadFarm, requireMasterAddress } from "./wallet-store.js";
+import { assertMainnet, recoverTransfers } from "./transfers.js";
+import { sweepAll } from "./wallets.js";
+const active = new Set<Promise<void>>();
 let spent = 0;
 let running = true;
 
@@ -31,7 +34,7 @@ async function doBuy(w: Keypair) {
 }
 
 async function doSell(w: Keypair, pct: number) {
-  const ata = await getAssociatedTokenAddress(MINT, w.publicKey);
+  const ata = await getAssociatedTokenAddress(requireMint(), w.publicKey);
   const b = await conn.getTokenAccountBalance(ata).catch(() => null);
   if (!b || !Number(b.value.amount)) return;
   const amount = BigInt(Math.floor(Number(b.value.amount) * pct));
@@ -42,7 +45,6 @@ async function doSell(w: Keypair, pct: number) {
 
 async function round(w: Keypair) {
   const id = w.publicKey.toBase58();
-  busy.add(id);
   try {
     for (let r = 0; r < CFG.roundsPerWallet && running; r++) {
       if (spent >= CFG.maxSpendSol) {
@@ -62,20 +64,34 @@ async function round(w: Keypair) {
     }
   } catch (e: any) {
     log(`erro ${id.slice(0, 8)} ${e.message}`);
-  } finally {
-    busy.delete(id);
   }
 }
 
-log(`modo ${LIVE ? "LIVE" : "DRY"} | ${farm.length} carteiras | teto ${CFG.maxSpendSol}`);
-while (running) {
-  const w = farm[randInt(0, farm.length - 1)];
-  if (busy.has(w.publicKey.toBase58())) {
-    await sleep(300);
-    continue;
+const unlock = lockWalletOperations();
+try {
+  const farm = loadFarm(CFG.wallets);
+  if (LIVE) {
+    requireMasterAddress();
+    requireMint();
+    await assertMainnet(conn);
+    await recoverTransfers(conn);
   }
-  round(w);
-  await sleep(rand(CFG.gapMinMs, CFG.gapMaxMs));
+  log(`modo ${LIVE ? "LIVE" : "DRY"} | ${farm.length} carteiras | teto ${CFG.maxSpendSol}`);
+  try {
+    const queue = farm.slice();
+    while (running && queue.length) {
+      const index = randInt(0, queue.length - 1);
+      const [wallet] = queue.splice(index, 1);
+      const task = round(wallet);
+      active.add(task);
+      void task.then(() => active.delete(task), () => active.delete(task));
+      if (queue.length) await sleep(rand(CFG.gapMinMs, CFG.gapMaxMs));
+    }
+  } finally {
+    await Promise.allSettled(active);
+    if (LIVE) await sweepAll(true);
+  }
+  log(`fim estimado ${spent.toFixed(4)} SOL`);
+} finally {
+  unlock();
 }
-while (busy.size) await sleep(1000);
-log(`fim estimado ${spent.toFixed(4)} SOL`);

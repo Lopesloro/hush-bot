@@ -13,10 +13,20 @@ import { conn, send } from "./lib.js";
 const PUMP_ID = new PublicKey("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P");
 const online = new OnlinePumpSdk(conn);
 
-export const MINT = new PublicKey(CFG.mint);
+export let MINT: PublicKey | null = null;
+try {
+  MINT = CFG.mint ? new PublicKey(CFG.mint) : null;
+} catch {
+  MINT = null;
+}
+
+export function requireMint() {
+  if (!MINT) throw new Error("MINT nao configurado");
+  return MINT;
+}
 
 export const curvePda = () =>
-  PublicKey.findProgramAddressSync([Buffer.from("bonding-curve"), MINT.toBuffer()], PUMP_ID)[0];
+  PublicKey.findProgramAddressSync([Buffer.from("bonding-curve"), requireMint().toBuffer()], PUMP_ID)[0];
 
 let cache: { global: any; feeConfig: any; at: number } | null = null;
 
@@ -28,9 +38,10 @@ async function meta() {
 }
 
 export async function buy(w: Keypair, sol: number) {
+  const mint = requireMint();
   const [{ global, feeConfig }, st] = await Promise.all([
     meta(),
-    online.fetchBuyState(MINT, w.publicKey),
+    online.fetchBuyState(mint, w.publicKey),
   ]);
   const solAmount = new BN(Math.floor(sol * 1e9));
   const ix = await PUMP_SDK.buyInstructions({
@@ -38,7 +49,7 @@ export async function buy(w: Keypair, sol: number) {
     bondingCurveAccountInfo: st.bondingCurveAccountInfo,
     bondingCurve: st.bondingCurve,
     associatedUserAccountInfo: st.associatedUserAccountInfo,
-    mint: MINT,
+    mint,
     user: w.publicKey,
     solAmount,
     amount: getBuyTokenAmountFromSolAmount({
@@ -56,16 +67,17 @@ export async function buy(w: Keypair, sol: number) {
 }
 
 export async function sell(w: Keypair, amount: bigint) {
+  const mint = requireMint();
   const [{ global, feeConfig }, st] = await Promise.all([
     meta(),
-    online.fetchSellState(MINT, w.publicKey),
+    online.fetchSellState(mint, w.publicKey),
   ]);
   const amt = new BN(amount.toString());
   const ix = await PUMP_SDK.sellInstructions({
     global,
     bondingCurveAccountInfo: st.bondingCurveAccountInfo,
     bondingCurve: st.bondingCurve,
-    mint: MINT,
+    mint,
     user: w.publicKey,
     amount: amt,
     solAmount: getSellSolAmountFromTokenAmount({

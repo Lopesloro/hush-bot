@@ -1,9 +1,9 @@
 import "dotenv/config";
 
 export const CFG = {
-  rpc: process.env.RPC!,
-  mint: process.env.MINT!,
-  masterKey: process.env.MASTER_KEY!,
+  rpc: process.env.RPC || "https://api.mainnet-beta.solana.com",
+  mint: process.env.MINT,
+  masterKey: process.env.MASTER_KEY,
 
   wallets: 40,
   nHolder: 12,

@@ -40,5 +40,5 @@ export function stats(windowMs = 3_600_000) {
   const r = db.prepare("SELECT own, COUNT(*) n FROM txs WHERE ts > ? GROUP BY own").all(since) as any[];
   const fake = r.find((x) => x.own === 1)?.n ?? 0;
   const real = r.find((x) => x.own === 0)?.n ?? 0;
-  return { fake, real, ratio: real ? fake / real : Infinity };
+  return { fake, real, ratio: real ? fake / real : null };
 }

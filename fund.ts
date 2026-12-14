@@ -1,28 +1,24 @@
-import { SystemProgram, LAMPORTS_PER_SOL, Transaction } from "@solana/web3.js";
-import { CFG } from "./config.js";
-import { conn, master, loadFarm, send, sleep, rand, log } from "./lib.js";
+import { LAMPORTS_PER_SOL } from "@solana/web3.js";
+import { CFG, LIVE } from "./config.js";
+import { lockWalletOperations } from "./db.js";
+import { distributeFunding } from "./funding.js";
+import { conn } from "./lib.js";
+import { assertMainnet } from "./transfers.js";
+import { loadFarm, loadFunding, requireMasterAddress } from "./wallet-store.js";
 
-const farm = loadFarm(CFG.wallets);
-const total = farm.length * CFG.fundPerWallet;
-const bal = (await conn.getBalance(master.publicKey)) / LAMPORTS_PER_SOL;
-log(`master ${bal.toFixed(3)} SOL | necessario ${total.toFixed(3)}`);
-if (bal < total + 0.05) {
-  console.error("saldo insuficiente");
-  process.exit(1);
-}
-
-for (let i = 0; i < farm.length; i += 5) {
-  const tx = new Transaction();
-  for (const k of farm.slice(i, i + 5)) {
-    tx.add(
-      SystemProgram.transfer({
-        fromPubkey: master.publicKey,
-        toPubkey: k.publicKey,
-        lamports: Math.round(rand(CFG.fundPerWallet * 0.75, CFG.fundPerWallet * 1.3) * LAMPORTS_PER_SOL),
-      })
-    );
-  }
-  await send(master, [tx]);
-  log(`funding ${Math.min(i + 5, farm.length)}/${farm.length}`);
-  await sleep(rand(500, 1800));
+const unlock = lockWalletOperations();
+try {
+  requireMasterAddress();
+  const funding = loadFunding();
+  const farm = loadFarm(CFG.wallets);
+  await assertMainnet(conn);
+  await distributeFunding(conn, funding, farm.map((key) => key.publicKey), {
+    live: LIVE,
+    targetLamports: Math.round(CFG.fundPerWallet * LAMPORTS_PER_SOL),
+    reserveLamports: Math.round(CFG.reserveTotal * LAMPORTS_PER_SOL),
+    onQuote: (quote) => console.log(JSON.stringify({ mode: LIVE ? "live" : "preview", funding: funding.publicKey.toBase58(), ...quote })),
+    onFinalized: (signature) => console.log(`Abastecimento finalizado ${signature}`),
+  });
+} finally {
+  unlock();
 }

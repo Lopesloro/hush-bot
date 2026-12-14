@@ -8,8 +8,12 @@
     "dry": "tsx bot.ts",
     "bot": "tsx bot.ts --live",
     "sweep": "tsx sweep.ts",
+    "wallets": "tsx wallet-cli.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test test/*.test.ts"
+    "test": "node --import tsx --test test/*.test.ts",
+    "test:sim": "node --import tsx --test --test-reporter=tap test/simulation.test.ts test/telegram-api.test.ts",
+    "telegram:sim": "node --import tsx telegram-sim.ts",
+    "telegram:bot": "node --env-file-if-exists=.env.telegram --import tsx telegram-bot.ts"
   },
   "dependencies": {
     "@pump-fun/pump-sdk": "^4.3.1",

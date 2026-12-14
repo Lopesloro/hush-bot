@@ -1,6 +1,6 @@
 import { Keypair } from "@solana/web3.js";
 import { PumpSdk } from "@pump-fun/pump-sdk";
-import { master, send, log } from "./lib.js";
+import { requireMaster, send, log } from "./lib.js";
 
 const sdk = new PumpSdk();
 
@@ -16,6 +16,7 @@ export async function uploadMeta(m: { name: string; symbol: string; desc: string
 }
 
 export async function createToken(meta: Parameters<typeof uploadMeta>[0]) {
+  const master = requireMaster();
   const uri = await uploadMeta(meta);
   const mint = Keypair.generate();
   const ix = await sdk.createInstruction({
