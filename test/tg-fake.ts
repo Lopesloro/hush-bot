@@ -108,6 +108,7 @@ chain.curveStatus = async (m: PublicKey) =>
   m.equals(ACTIVE) ? "active" : m.equals(MIGRATED) ? "migrated" : "missing";
 chain.buy = async (w: Keypair, sol: number) => {
   const me = w.publicKey.toBase58();
+  await new Promise((r) => setTimeout(r, 2000)); // tempo de rede: com 20 em paralelo, o Parar pega o 1º lote
   if (failBuy.has(me)) throw new Error("slippage excedido (falso)");
   const ata = (await getAssociatedTokenAddress(ACTIVE, w.publicKey)).toBase58();
   const cost = Math.floor(sol * 1e9) + FEE + (tokens.has(ata) ? 0 : RENT);

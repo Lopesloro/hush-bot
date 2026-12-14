@@ -100,7 +100,7 @@ export async function buyPlan(sol: number) {
   for (const r of rows) {
     const ata = await getAssociatedTokenAddress(mint, new PublicKey(r.pubkey));
     const needsAta = !(await conn.getAccountInfo(ata));
-    if (r.sol >= sol + CFG.feeReserve + (needsAta ? ATA_COST : 0)) ready.push(r.pubkey);
+    if (r.sol >= sol * (1 + CFG.buySlippagePct / 100) + CFG.feeReserve + (needsAta ? ATA_COST : 0)) ready.push(r.pubkey);
   }
   return { ready, skipped: rows.length - ready.length, total: ready.length * sol };
 }
@@ -109,18 +109,25 @@ export async function buyAll(sol: number, onTick?: Tick) {
   const { ready, skipped } = await buyPlan(sol);
   let bought = 0, failed = 0, lastError = "";
   await begin();
-  for (const pubkey of ready) {
-    if (stopped()) break;
-    try {
-      await chain.buy(keyOf(pubkey), sol);
-      bought++;
-      if (onTick && bought % 5 === 0) await onTick(`compradas ${bought}/${ready.length}`);
-    } catch (e) {
-      failed++;
-      lastError = errText(e);
+  // Compras em paralelo: até CFG.buyConcurrency ao mesmo tempo, para as 40 caberem em ~1 minuto.
+  // Cada compra usa o estado da curva de quando começou; buySlippagePct cobre o preço que as outras empurram.
+  let next = 0;
+  const worker = async () => {
+    while (!stopped()) {
+      const pubkey = ready[next++];
+      if (!pubkey) return;
+      try {
+        await chain.buy(keyOf(pubkey), sol, CFG.buySlippagePct);
+        bought++;
+        if (onTick && bought % 10 === 0) await onTick(`compradas ${bought}/${ready.length}`);
+      } catch (e) {
+        failed++;
+        lastError = errText(e);
+      }
+      await sleep(150);
     }
-    await sleep(400);
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(CFG.buyConcurrency, ready.length) }, worker));
   return { bought, failed, skipped, sol: bought * sol, lastError, stopped: stopped() };
 }
 

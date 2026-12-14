@@ -42,7 +42,7 @@ async function meta() {
   return cache;
 }
 
-export async function buy(w: Keypair, sol: number) {
+export async function buy(w: Keypair, sol: number, slippagePct = CFG.slippagePct) {
   const mint = requireMint();
   const [{ global, feeConfig }, st] = await Promise.all([
     meta(),
@@ -65,7 +65,7 @@ export async function buy(w: Keypair, sol: number) {
       amount: solAmount,
       quoteMint: NATIVE_MINT,
     }),
-    slippage: CFG.slippagePct,
+    slippage: slippagePct,
     tokenProgram: TOKEN_PROGRAM_ID,
   });
   return send(w, ix);

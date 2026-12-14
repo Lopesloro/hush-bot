@@ -25,6 +25,8 @@ export const CFG = {
   feeMax: 450_000,
 
   slippagePct: 1.5,
+  buyConcurrency: 20,
+  buySlippagePct: 10,
   skipSellChance: 0.18,
   feeReserve: 0.006,
   reserveTotal: 0.05,
