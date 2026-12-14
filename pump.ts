@@ -8,7 +8,7 @@ import {
   getSellSolAmountFromTokenAmount,
 } from "@pump-fun/pump-sdk";
 import { CFG } from "./config.js";
-import { conn, send } from "./lib.js";
+import { conn, send, sendFast } from "./lib.js";
 
 const PUMP_ID = new PublicKey("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P");
 const online = new OnlinePumpSdk(conn);
@@ -96,7 +96,7 @@ export async function sell(w: Keypair, amount: bigint, slippagePct = CFG.slippag
     tokenProgram: TOKEN_PROGRAM_ID,
     mayhemMode: false,
   });
-  return send(w, ix);
+  return sendFast(w, ix);
 }
 
 export async function quote(sol: number) {

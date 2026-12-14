@@ -5,9 +5,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Keypair, PublicKey, SystemInstruction, SystemProgram, Transaction } from "@solana/web3.js";
-import { TOKEN_PROGRAM_ID, getAssociatedTokenAddress } from "@solana/spl-token";
-import bs58 from "bs58";
+import { Keypair, PublicKey } from "@solana/web3.js";
+import { getAssociatedTokenAddress } from "@solana/spl-token";
 
 const repo = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hush-tg-fake-"));
@@ -34,100 +33,10 @@ globalThis.fetch = (async (url: string, init: any) => {
   return { json: async () => ({ ok: true, result: [] }) };
 }) as any;
 
-// ---------- Solana falsa ----------
-const RENT = 2_039_280;
-const RENT_MIN = 890_880;
-const FEE = 5_000;
-const lam = new Map<string, number>();
-const tokens = new Map<string, bigint>();
-const statuses = new Map<string, any>();
-const failBuy = new Set<string>();
-const failSell = new Set<string>();
-const failSellOnce = new Set<string>();
-const get = (k: string) => lam.get(k) ?? 0;
-function setLam(k: string, v: number) {
-  if (v < 0) throw new Error(`saldo insuficiente em ${k.slice(0, 6)}`);
-  if (v > 0 && v < RENT_MIN) throw new Error(`conta ${k.slice(0, 6)} ficaria abaixo do mínimo de rent (${v})`);
-  lam.set(k, v);
-}
-
-const { conn } = await import(path.join(repo, "lib.ts"));
-const c = conn as any;
-c.getGenesisHash = async () => "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
-c.getMultipleAccountsInfo = async (ks: PublicKey[]) =>
-  ks.map((k) => (get(k.toBase58()) ? { lamports: get(k.toBase58()) } : null));
-c.getBalance = async (k: PublicKey) => get(k.toBase58());
-c.getAccountInfo = async (k: PublicKey) => {
-  const s = k.toBase58();
-  if (tokens.has(s)) return { lamports: RENT, data: Buffer.alloc(165) };
-  return get(s) ? { lamports: get(s), data: Buffer.alloc(0) } : null;
-};
-c.getTokenAccountBalance = async (k: PublicKey) => {
-  const t = tokens.get(k.toBase58());
-  if (t === undefined) throw new Error("could not find account");
-  return { value: { amount: t.toString() } };
-};
-c.getLatestBlockhash = async () => ({ blockhash: Keypair.generate().publicKey.toBase58(), lastValidBlockHeight: 1e9 });
-c.getFeeForMessage = async () => ({ value: FEE });
-c.getSignatureStatuses = async ([s]: string[]) => ({ value: [statuses.get(s) ?? null] });
-c.getBlockHeight = async () => 1;
-c.confirmTransaction = async () => ({ value: { err: null } });
-c.sendRawTransaction = async (raw: Buffer) => {
-  const tx = Transaction.from(raw);
-  if (!tx.verifySignatures()) throw new Error("assinatura inválida ou faltando");
-  const snapshot = new Map(lam), tsnap = new Map(tokens);
-  try {
-    setLam(tx.feePayer!.toBase58(), get(tx.feePayer!.toBase58()) - FEE);
-    for (const ix of tx.instructions) {
-      if (ix.programId.equals(SystemProgram.programId)) {
-        const t = SystemInstruction.decodeTransfer(ix);
-        const from = t.fromPubkey.toBase58(), to = t.toPubkey.toBase58();
-        setLam(from, get(from) - Number(t.lamports));
-        setLam(to, get(to) + Number(t.lamports));
-      } else if (ix.programId.equals(TOKEN_PROGRAM_ID)) {
-        const acc = ix.keys[0].pubkey.toBase58(), dest = ix.keys[1].pubkey.toBase58();
-        if ((tokens.get(acc) ?? -1n) !== 0n) throw new Error("close de conta com token (non-native account can only be closed if its balance is zero)");
-        tokens.delete(acc);
-        setLam(dest, get(dest) + RENT);
-      } else throw new Error(`programa inesperado ${ix.programId.toBase58()}`);
-    }
-  } catch (e) {
-    lam.clear(); snapshot.forEach((v, k) => lam.set(k, v));
-    tokens.clear(); tsnap.forEach((v, k) => tokens.set(k, v));
-    throw e;
-  }
-  const sig = bs58.encode(tx.signature!);
-  statuses.set(sig, { confirmationStatus: "finalized", err: null, slot: 1, confirmations: null });
-  return sig;
-};
-
-const ACTIVE = Keypair.generate().publicKey;
-const MIGRATED = Keypair.generate().publicKey;
-const { chain, operational, fundingAddress } = await import(path.join(repo, "engine.ts"));
-const PRICE = 30n; // tokens brutos por lamport
-chain.curveStatus = async (m: PublicKey) =>
-  m.equals(ACTIVE) ? "active" : m.equals(MIGRATED) ? "migrated" : "missing";
-chain.buy = async (w: Keypair, sol: number) => {
-  const me = w.publicKey.toBase58();
-  await new Promise((r) => setTimeout(r, 2000)); // tempo de rede: com 20 em paralelo, o Parar pega o 1º lote
-  if (failBuy.has(me)) throw new Error("slippage excedido (falso)");
-  const ata = (await getAssociatedTokenAddress(ACTIVE, w.publicKey)).toBase58();
-  const cost = Math.floor(sol * 1e9) + FEE + (tokens.has(ata) ? 0 : RENT);
-  setLam(me, get(me) - cost);
-  tokens.set(ata, (tokens.get(ata) ?? 0n) + BigInt(Math.floor(sol * 1e9)) * PRICE);
-  return "fake-buy";
-};
-chain.sell = async (w: Keypair, amount: bigint) => {
-  const me = w.publicKey.toBase58();
-  if (failSell.has(me)) throw new Error("curva ocupada (falso)");
-  if (failSellOnce.delete(me)) throw new Error("slippage na venda (falso)");
-  const ata = (await getAssociatedTokenAddress(ACTIVE, w.publicKey)).toBase58();
-  const held = tokens.get(ata) ?? 0n;
-  if (amount > held) throw new Error("venda maior que o saldo");
-  tokens.set(ata, held - amount);
-  setLam(me, get(me) + Number(amount / PRICE) - FEE);
-  return "fake-sell";
-};
+// ---------- Solana falsa (test/fake-chain.ts) ----------
+const { RENT, FEE, PRICE, lam, tokens, statuses, failBuy, failSell, failSellOnce, get, setLam, ACTIVE, MIGRATED, chain, operational, fundingAddress, delays } =
+  await import(path.join(repo, "test/fake-chain.ts"));
+delays.sell = 600; // venda falsa leva 0,6 s, para dar tempo de mandar mensagens durante o job
 
 const store = await import(path.join(repo, "wallet-store.ts"));
 const { db } = await import(path.join(repo, "db.ts"));
@@ -280,7 +189,7 @@ await step("Status com token nas carteiras mostra o botão grande", async () => 
 await step("VENDER TUDO vende 100% sem confirmação e repete a que falhou", async () => {
   failSellOnce.add(wallets()[7]);
   const out = await msg("VENDER TUDO");
-  has(out, /Vendido 100% em 40 carteiras\.\nAgora use Sacar/);
+  has(out, /Vendido 100% em 40 carteiras em [\d.]+ s\.\nAgora use Sacar/);
   assert.ok(!/Confirmar/.test(out) && !/falhas/.test(out), out);
   assert.equal(await held(), 0);
   assert.ok(bigRemoved(), "botão grande não saiu depois de vender");
@@ -340,9 +249,26 @@ await step("HTML recusado pelo Telegram é reenviado sem formatação", async ()
   has(out, /HUSH · REAL/);
   assert.ok(!out.includes("<b>"));
 });
-await step("transações gravadas e finalizadas", async () => {
+await step("envio rápido da venda: entra uma vez, reenvio não duplica, grava confirmed", async () => {
+  const { sendFast } = await import(path.join(repo, "lib.ts"));
+  const { SystemProgram: SP } = await import("@solana/web3.js");
+  const payer = Keypair.generate(), to = Keypair.generate().publicKey;
+  lam.set(payer.publicKey.toBase58(), 10_000_000);
+  const c = (await import(path.join(repo, "lib.ts"))).conn as any;
+  const realConfirm = c.confirmTransaction;
+  c.confirmTransaction = async () => { await new Promise((r) => setTimeout(r, 3400)); return { value: { err: null } }; }; // força 2 reenvios
+  try {
+    const t0 = Date.now();
+    const sig = await sendFast(payer, [SP.transfer({ fromPubkey: payer.publicKey, toPubkey: to, lamports: 1_000_000 })]);
+    assert.ok(Date.now() - t0 < 5000);
+    assert.equal(get(to.toBase58()), 1_000_000, "transferência aplicada mais de uma vez");
+    const row = db.prepare("SELECT status, operation FROM wallet_transfers WHERE signature = ?").get(sig) as any;
+    assert.deepEqual([row.status, row.operation], ["confirmed", "sell"]);
+  } finally { c.confirmTransaction = realConfirm; }
+});
+await step("transações gravadas e concluídas", async () => {
   const rows = db.prepare("SELECT status, count(*) n FROM wallet_transfers GROUP BY status").all() as any[];
-  assert.deepEqual(rows.map((r) => r.status), ["finalized"]);
+  for (const r of rows) assert.ok(["finalized", "confirmed"].includes(r.status), `status ${r.status}`);
 });
 
 // ---------- relatório ----------

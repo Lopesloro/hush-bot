@@ -1,5 +1,5 @@
 import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, type TransactionInstruction } from "@solana/web3.js";
-import { createCloseAccountInstruction, getAssociatedTokenAddress } from "@solana/spl-token";
+import { createCloseAccountInstruction, getAssociatedTokenAddress, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import bs58 from "bs58";
 import { conn, sleep } from "./lib.js";
 import { buy, curveStatus, requireMint, sell } from "./pump.js";
@@ -51,14 +51,24 @@ async function tokenAmount(owner: PublicKey, mint: PublicKey) {
   return { ata, amount: b ? BigInt(b.value.amount) : 0n };
 }
 
+// Saldo de token de várias carteiras em 1 chamada por 100 (lê o u64 do offset 64 da conta SPL).
+async function tokenBalances(mint: PublicKey, pubkeys: string[]) {
+  const out = new Map<string, bigint>();
+  for (let i = 0; i < pubkeys.length; i += 100) {
+    const part = pubkeys.slice(i, i + 100);
+    const infos = await conn.getMultipleAccountsInfo(
+      part.map((p) => getAssociatedTokenAddressSync(mint, new PublicKey(p))), "confirmed");
+    infos.forEach((info, j) =>
+      out.set(part[j], info && info.data.length >= 72 ? info.data.readBigUInt64LE(64) : 0n));
+  }
+  return out;
+}
+
 export async function holdings() {
-  const mint = requireMint();
+  const amounts = await tokenBalances(requireMint(), operational());
   let wallets = 0;
   let total = 0n;
-  for (const pubkey of operational()) {
-    const { amount } = await tokenAmount(new PublicKey(pubkey), mint);
-    if (amount > 0n) { wallets++; total += amount; }
-  }
+  for (const amount of amounts.values()) if (amount > 0n) { wallets++; total += amount; }
   return { wallets, total };
 }
 
@@ -67,6 +77,7 @@ export async function holdings() {
 export async function sellPct(pct: number, onTick?: Tick) {
   if (!(pct > 0 && pct <= 1)) throw new Error("Percentual de venda inválido");
   const mint = requireMint();
+  const t0 = Date.now();
   let todo = operational();
   let sold = 0, lastError = "";
   await begin();
@@ -75,6 +86,8 @@ export async function sellPct(pct: number, onTick?: Tick) {
   const passes = pct >= 1 ? CFG.sellPasses : 1;
   for (let pass = 0; pass < passes && todo.length && !stopped(); pass++) {
     const failedNow: string[] = [];
+    const amounts = await tokenBalances(mint, todo);
+    todo = todo.filter((p) => (amounts.get(p) ?? 0n) > 0n);
     let next = 0;
     const worker = async () => {
       while (!stopped()) {
@@ -82,7 +95,7 @@ export async function sellPct(pct: number, onTick?: Tick) {
         if (!pubkey) return;
         const w = keyOf(pubkey);
         try {
-          const { amount: held } = await tokenAmount(w.publicKey, mint);
+          const held = amounts.get(pubkey) ?? 0n;
           const amount = pct >= 1 ? held : (held * BigInt(Math.round(pct * 10_000))) / 10_000n;
           if (amount <= 0n) continue;
           await chain.sell(w, amount, CFG.sellSlippagePct);
@@ -92,14 +105,13 @@ export async function sellPct(pct: number, onTick?: Tick) {
           failedNow.push(pubkey);
           lastError = errText(e);
         }
-        await sleep(150);
       }
     };
     await Promise.all(Array.from({ length: Math.min(CFG.sellConcurrency, todo.length) }, worker));
     todo = failedNow;
-    if (todo.length && pass + 1 < passes) await sleep(1500);
+    if (todo.length && pass + 1 < passes) await sleep(800);
   }
-  return { sold, failed: todo.length, lastError: todo.length ? lastError : "", stopped: stopped() };
+  return { sold, failed: todo.length, lastError: todo.length ? lastError : "", stopped: stopped(), seconds: (Date.now() - t0) / 1000 };
 }
 
 export const sellRest = (onTick?: Tick) => sellPct(1, onTick);

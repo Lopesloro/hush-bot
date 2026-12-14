@@ -38,7 +38,8 @@ let pending: (Pending & { at: number }) | null = null;
 let job: { name: string; started: number } | null = null;
 
 const log = (...a: unknown[]) => console.error(new Date().toISOString(), ...a);
-const mode = () => (LIVE ? "<b>REAL</b>" : "simulação");
+const DEMO = process.env.HUSH_DEMO === "1"; // demo: Solana falsa (test/tg-demo.ts), Telegram de verdade
+const mode = () => (DEMO ? "<b>DEMO falsa</b>" : LIVE ? "<b>REAL</b>" : "simulação");
 const fmt = (n: number, d = 4) => n.toFixed(d);
 
 // ---------- telegram ----------
@@ -265,7 +266,7 @@ async function sellAllNow() {
     const r = await sellPct(1, tick);
     const left = (await holdings()).wallets;
     if (!left) await say("Tudo vendido.", NO_BIG).catch(() => {});
-    return `${LIVE ? "Vendido" : "Simulação: vendido"} 100% em ${r.sold} carteiras.` +
+    return `${LIVE ? "Vendido" : "Simulação: vendido"} 100% em ${r.sold} carteiras em ${r.seconds.toFixed(1)} s.` +
       failures(r.failed, r.lastError) + stoppedNote(r.stopped) +
       (left ? `\n${left} carteiras ainda com token: toque ${SELL_ALL} de novo.` : "\nAgora use Sacar.");
   });
@@ -427,6 +428,7 @@ export async function processUpdate(u: any) {
   }
   const text = (u.message?.text ?? u.callback_query?.data ?? "").trim();
   if (!text) return;
+  log("recebido:", text.slice(0, 80));
   try {
     // Jobs não são esperados aqui: o loop segue lendo mensagens durante compra/venda/saque.
     const before = job;
@@ -464,10 +466,12 @@ export function boot() {
   requireMasterAddress();
 }
 
-if (process.argv[1]?.endsWith("tg.ts")) {
+export async function start() {
   boot();
-  log(`tg pronto · ${LIVE ? "REAL" : "simulação"} · rpc ${CFG.rpc.replace(/api-key=[^&]+/, "api-key=***")}`);
+  log(`tg pronto · ${DEMO ? "DEMO" : LIVE ? "REAL" : "simulação"} · rpc ${CFG.rpc.replace(/api-key=[^&]+/, "api-key=***")}`);
   await say(`HUSH online · ${mode()}\ntoken <code>${currentMint() ?? "—"}</code>`).catch((e) => log("aviso inicial:", e.message));
   if (currentMint()) await holdings().then(async (h) => { if (h.wallets) await showSellAll(); }).catch((e) => log("holdings inicial:", e.message));
   await loop();
 }
+
+if (process.argv[1]?.endsWith("tg.ts")) await start();

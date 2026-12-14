@@ -69,6 +69,47 @@ export async function recoverTransfers(rpc: Connection) {
   for (const row of pending) await settle(rpc, row);
 }
 
+// Envio rápido (vendas): sem simulação, reenvia a cada 1,5 s até confirmar ("confirmed", ~1-2 s) ou o blockhash vencer.
+// Grava na mesma tabela; o status final fica "confirmed" (não espera os ~13 s do finalized).
+export async function submitFast(
+  rpc: Connection,
+  tx: Transaction,
+  signer: Keypair,
+  metadata: Metadata & { fee: number },
+) {
+  tx.sign(signer);
+  const signature = bs58.encode(tx.signature!);
+  const raw = tx.serialize();
+  const blockhash = tx.recentBlockhash!;
+  const expires = tx.lastValidBlockHeight!;
+  db.prepare(`
+    INSERT INTO wallet_transfers (signature, operation, sender, destination, amount, fee, raw, expires, blockhash, status, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+  `).run(signature, metadata.operation, signer.publicKey.toBase58(), metadata.destination?.toBase58() ?? null,
+    metadata.amount?.toString() ?? null, metadata.fee, raw, expires, blockhash, Date.now());
+
+  const blast = () => rpc.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }).catch(() => null);
+  await blast();
+  const timer = setInterval(blast, 1500);
+  try {
+    const { value } = await rpc.confirmTransaction({ signature, blockhash, lastValidBlockHeight: expires }, "confirmed");
+    if (value.err) {
+      mark(signature, "failed", value.err);
+      throw new Error(`Transação entrou com erro ${JSON.stringify(value.err)}. Assinatura ${signature}`);
+    }
+  } catch (e: any) {
+    if (String(e?.message).startsWith("Transação entrou com erro")) throw e;
+    const state = await readStatus(rpc, signature).catch(() => null);
+    if (state && !state.err) { mark(signature, state.confirmationStatus ?? "confirmed"); return signature; }
+    mark(signature, state?.err ? "failed" : "expired", state?.err ?? String(e?.message ?? e));
+    throw new Error(`Venda não entrou (${String(e?.message ?? e).slice(0, 80)}). Assinatura ${signature}`);
+  } finally {
+    clearInterval(timer);
+  }
+  mark(signature, "confirmed");
+  return signature;
+}
+
 export async function submitTransaction(
   rpc: Connection,
   prepared: Awaited<ReturnType<typeof prepareTransaction>>,
