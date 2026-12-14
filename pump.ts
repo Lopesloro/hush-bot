@@ -20,6 +20,11 @@ try {
   MINT = null;
 }
 
+export function setMint(value: PublicKey | null) {
+  MINT = value;
+  cache = null;
+}
+
 export function requireMint() {
   if (!MINT) throw new Error("MINT nao configurado");
   return MINT;
