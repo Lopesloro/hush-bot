@@ -9,3 +9,4 @@ run.log
 .env.telegram.operator
 .hush-telegram-simulation.tap
 .hush-telegram-status.json
+tg.log

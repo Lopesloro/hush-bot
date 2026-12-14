@@ -4,8 +4,9 @@ import bs58 from "bs58";
 import { conn, sleep } from "./lib.js";
 import { buy, requireMint, sell } from "./pump.js";
 import { CFG, LIVE } from "./config.js";
-import { prepareTransaction, submitTransaction } from "./transfers.js";
-import { loadFunding, listWallets, requireMasterAddress, walletSecret } from "./wallet-store.js";
+import { assertMainnet, prepareTransaction, recoverTransfers, submitTransaction } from "./transfers.js";
+import { distributeFunding } from "./funding.js";
+import { loadFarm, loadFunding, listWallets, requireMasterAddress, walletSecret } from "./wallet-store.js";
 
 const RENT = 2_039_280;
 
@@ -33,6 +34,8 @@ export async function sellRest(onTick?: (msg: string) => Promise<void> | void) {
   const all = operational();
   let sold = 0;
   let failed = 0;
+  let lastError = "";
+  if (LIVE) await assertMainnet(conn);
   for (const pubkey of all) {
     const w = keyOf(pubkey);
     const ata = await getAssociatedTokenAddress(mint, w.publicKey);
@@ -42,12 +45,13 @@ export async function sellRest(onTick?: (msg: string) => Promise<void> | void) {
       await sell(w, BigInt(b.value.amount));
       sold++;
       if (onTick && sold % 5 === 0) await onTick(`${sold}/${all.length}`);
-    } catch {
+    } catch (e: any) {
       failed++;
+      lastError = e?.message ?? String(e);
     }
     await sleep(400);
   }
-  return { sold, failed };
+  return { sold, failed, lastError };
 }
 
 export async function sweepToMaster(onTick?: (msg: string) => Promise<void> | void) {
@@ -58,8 +62,13 @@ export async function sweepToMaster(onTick?: (msg: string) => Promise<void> | vo
   let moved = 0;
   let failed = 0;
   let lamports = 0;
+  let lastError = "";
+  if (LIVE) {
+    await assertMainnet(conn);
+    await recoverTransfers(conn);
+  }
 
-  for (const [i, pubkey] of all.entries()) {
+  for (const pubkey of all) {
     const w = keyOf(pubkey);
     const ixs = [];
     const ata = await getAssociatedTokenAddress(mint, w.publicKey);
@@ -86,12 +95,13 @@ export async function sweepToMaster(onTick?: (msg: string) => Promise<void> | vo
       moved++;
       lamports += amount;
       if (onTick && moved % 5 === 0) await onTick(`${moved}/${all.length}`);
-    } catch {
+    } catch (e: any) {
       failed++;
+      lastError = e?.message ?? String(e);
     }
     await sleep(250);
   }
-  return { moved, failed, sol: lamports / LAMPORTS_PER_SOL };
+  return { moved, failed, sol: lamports / LAMPORTS_PER_SOL, lastError };
 }
 
 const ATA_COST = RENT / LAMPORTS_PER_SOL;
@@ -113,6 +123,7 @@ export async function buyAll(sol: number, onTick?: (msg: string) => Promise<void
   let bought = 0;
   let failed = 0;
   let lastError = "";
+  if (LIVE) await assertMainnet(conn);
   for (const pubkey of ready) {
     try {
       await buy(keyOf(pubkey), sol);
@@ -126,3 +137,39 @@ export async function buyAll(sol: number, onTick?: (msg: string) => Promise<void
   }
   return { bought, failed, skipped, sol: bought * sol, lastError };
 }
+
+export const fundingAddress = () => loadFunding().publicKey;
+
+export async function fundingBalance() {
+  return (await conn.getBalance(fundingAddress(), "finalized")) / LAMPORTS_PER_SOL;
+}
+
+type FundQuote = { balance: number; deficit: number; fee: number; reserve: number };
+
+async function runFunding(perWallet: number, live: boolean) {
+  const funding = loadFunding();
+  const farm = loadFarm(CFG.wallets).map((k) => k.publicKey);
+  let quote: FundQuote = { balance: 0, deficit: 0, fee: 0, reserve: 0 };
+  const signatures: string[] = [];
+  if (live) await assertMainnet(conn);
+  await distributeFunding(conn, funding, farm, {
+    live,
+    targetLamports: Math.round(perWallet * LAMPORTS_PER_SOL),
+    reserveLamports: Math.round(CFG.reserveTotal * LAMPORTS_PER_SOL),
+    onQuote: (q) => { quote = q; },
+    onFinalized: (sig) => { signatures.push(sig); },
+  });
+  const sol = (n: number) => n / LAMPORTS_PER_SOL;
+  return {
+    wallets: farm.length,
+    balance: sol(quote.balance),
+    deficit: sol(quote.deficit),
+    fee: sol(quote.fee),
+    reserve: sol(quote.reserve),
+    enough: quote.balance >= quote.deficit + quote.fee + quote.reserve,
+    signatures,
+  };
+}
+
+export const fundPlan = (perWallet: number) => runFunding(perWallet, false);
+export const fundAll = (perWallet: number) => runFunding(perWallet, LIVE);

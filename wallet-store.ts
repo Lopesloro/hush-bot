@@ -70,7 +70,7 @@ export function getSetting(key: string) {
 }
 
 export function setSetting(key: string, value: string) {
-  db.prepare("INSERT INTO settings VALUES (?, ?)").run(key, value);
+  db.prepare("INSERT OR REPLACE INTO settings VALUES (?, ?)").run(key, value);
 }
 
 export const configureMaster = db.transaction((address: string) => {

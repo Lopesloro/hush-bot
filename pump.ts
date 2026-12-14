@@ -107,3 +107,10 @@ export async function quote(sol: number) {
   const eff = sol * 0.99;
   return (vTok * eff) / (vSol + eff);
 }
+
+export async function curveStatus(mint: PublicKey) {
+  const pda = PublicKey.findProgramAddressSync([Buffer.from("bonding-curve"), mint.toBuffer()], PUMP_ID)[0];
+  const acc = await conn.getAccountInfo(pda);
+  if (!acc) return "missing" as const;
+  return acc.data.readUInt8(48) ? ("migrated" as const) : ("active" as const);
+}

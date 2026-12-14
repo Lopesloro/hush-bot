@@ -2,31 +2,30 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>KeepAlive</key>
-	<true/>
-	<key>Label</key>
-	<string>com.hush.telegram</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>/Users/lopes/.nvm/versions/node/v24.19.0/bin/node</string>
-		<string>--import</string>
-		<string>tsx</string>
-		<string>telegram-bot.ts</string>
-		<string>--auto</string>
-		<string>--report</string>
-		<string>.hush-telegram-simulation.tap</string>
-	</array>
-	<key>RunAtLoad</key>
-	<true/>
-	<key>StandardErrorPath</key>
-	<string>/dev/null</string>
-	<key>StandardOutPath</key>
-	<string>/dev/null</string>
-	<key>ThrottleInterval</key>
-	<integer>15</integer>
-	<key>Umask</key>
-	<integer>63</integer>
-	<key>WorkingDirectory</key>
-	<string>/Users/lopes/hush-bot</string>
+  <key>Label</key>
+  <string>com.hush.telegram</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/lopes/.nvm/versions/node/v24.19.0/bin/node</string>
+    <string>--env-file=.env.telegram</string>
+    <string>--import</string>
+    <string>tsx</string>
+    <string>tg.ts</string>
+    <string>--live</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/lopes/hush-bot</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>15</integer>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/lopes/hush-bot/tg.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/lopes/hush-bot/tg.log</string>
 </dict>
 </plist>
