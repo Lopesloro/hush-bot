@@ -3,7 +3,7 @@
 // Rodar (parar o serviço antes, senão dá 409):
 //   launchctl bootout gui/$(id -u)/com.hush.telegram
 //   npm run tg:demo
-//   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hush.telegram.plist
+//   launchctl bootstrap gui/$(id -u) ~/hush-bot/com.hush.telegram.plist
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
