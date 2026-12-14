@@ -2,7 +2,8 @@ import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from "@solana/web
 import { createCloseAccountInstruction, getAssociatedTokenAddress } from "@solana/spl-token";
 import bs58 from "bs58";
 import { conn, sleep } from "./lib.js";
-import { requireMint, sell } from "./pump.js";
+import { buy, requireMint, sell } from "./pump.js";
+import { CFG, LIVE } from "./config.js";
 import { prepareTransaction, submitTransaction } from "./transfers.js";
 import { loadFunding, listWallets, requireMasterAddress, walletSecret } from "./wallet-store.js";
 
@@ -72,6 +73,12 @@ export async function sweepToMaster(onTick?: (msg: string) => Promise<void> | vo
     }
     if (!ixs.length) continue;
 
+    if (!LIVE) {
+      moved++;
+      lamports += amount;
+      continue;
+    }
+
     try {
       const prepared = await prepareTransaction(conn, funding.publicKey, ixs);
       await submitTransaction(conn, prepared, w, funding,
@@ -85,4 +92,37 @@ export async function sweepToMaster(onTick?: (msg: string) => Promise<void> | vo
     await sleep(250);
   }
   return { moved, failed, sol: lamports / LAMPORTS_PER_SOL };
+}
+
+const ATA_COST = RENT / LAMPORTS_PER_SOL;
+
+export async function buyPlan(sol: number) {
+  const mint = requireMint();
+  const { rows } = await balances();
+  const ready: string[] = [];
+  for (const r of rows) {
+    const ata = await getAssociatedTokenAddress(mint, new PublicKey(r.pubkey));
+    const needsAta = !(await conn.getAccountInfo(ata));
+    if (r.sol >= sol + CFG.feeReserve + (needsAta ? ATA_COST : 0)) ready.push(r.pubkey);
+  }
+  return { ready, skipped: rows.length - ready.length, total: ready.length * sol };
+}
+
+export async function buyAll(sol: number, onTick?: (msg: string) => Promise<void> | void) {
+  const { ready, skipped } = await buyPlan(sol);
+  let bought = 0;
+  let failed = 0;
+  let lastError = "";
+  for (const pubkey of ready) {
+    try {
+      await buy(keyOf(pubkey), sol);
+      bought++;
+      if (onTick && bought % 5 === 0) await onTick(`${bought}/${ready.length}`);
+    } catch (e: any) {
+      failed++;
+      lastError = e?.message ?? String(e);
+    }
+    await sleep(400);
+  }
+  return { bought, failed, skipped, sol: bought * sol, lastError };
 }

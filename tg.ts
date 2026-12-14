@@ -3,7 +3,7 @@ import { lockWalletOperations } from "./db.js";
 import { setMint, requireMint } from "./pump.js";
 import { PublicKey } from "@solana/web3.js";
 import { configureMaster, getSetting, listWallets, requireMasterAddress, setSetting } from "./wallet-store.js";
-import { balances, operational, sellRest, sweepToMaster } from "./engine.js";
+import { balances, buyAll, buyPlan, operational, sellRest, sweepToMaster } from "./engine.js";
 import { sleep } from "./lib.js";
 
 const TOKEN = process.env.HUSH_TELEGRAM_TOKEN ?? "";
@@ -12,7 +12,21 @@ const CHAT = Number(process.env.HUSH_TELEGRAM_CHAT_ID);
 const API = `https://api.telegram.org/bot${TOKEN}`;
 
 let busy = false;
-let pending = false;
+let pending: null | { kind: "sweep" } | { kind: "buy"; sol: number } = null;
+let awaitingMint = false;
+
+const BUY_SIZES = [0.01, 0.02, 0.05];
+const ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+
+function currentMint() {
+  try {
+    return requireMint().toBase58();
+  } catch {
+    return null;
+  }
+}
+
+const mode = () => (LIVE ? "<b>LIVE</b>" : "simulação");
 
 async function call(method: string, body: unknown) {
   const r = await fetch(`${API}/${method}`, {
@@ -23,11 +37,14 @@ async function call(method: string, body: unknown) {
   return (await r.json()) as any;
 }
 
-const keys = (rows: string[][]) => ({
-  inline_keyboard: rows.map((row) => row.map((text) => ({ text, callback_data: text }))),
+type Button = string | [text: string, data: string];
+
+const keys = (rows: Button[][]) => ({
+  inline_keyboard: rows.map((row) => row.map((b) =>
+    typeof b === "string" ? { text: b, callback_data: b } : { text: b[0], callback_data: b[1] })),
 });
 
-const say = (text: string, rows?: string[][]) =>
+const say = (text: string, rows?: Button[][]) =>
   call("sendMessage", {
     chat_id: CHAT,
     text,
@@ -36,7 +53,7 @@ const say = (text: string, rows?: string[][]) =>
     ...(rows ? { reply_markup: keys(rows) } : {}),
   });
 
-const MENU = [["Saldo", "Carteiras"], ["Sacar", "Master"], ["Vender resto", "Status"]];
+const MENU = [["Token", "Comprar"], ["Saldo", "Carteiras"], ["Sacar", "Master"], ["Vender resto", "Status"]];
 
 async function showBalance() {
   const b = await balances();
@@ -49,9 +66,9 @@ async function showBalance() {
 async function askSweep() {
   const b = await balances();
   if (b.total < 0.0005) return say("Nada para recolher.", MENU);
-  pending = true;
+  pending = { kind: "sweep" };
   return say(
-    `Recolher <b>${b.total.toFixed(4)} SOL</b> para\n<code>${requireMasterAddress().toBase58()}</code>?`,
+    `${LIVE ? "" : "[simulação] "}Recolher <b>${b.total.toFixed(4)} SOL</b> para\n<code>${requireMasterAddress().toBase58()}</code>?`,
     [["Confirmar", "Cancelar"]],
   );
 }
@@ -73,16 +90,100 @@ async function doSweep() {
   }
 }
 
+async function showToken() {
+  awaitingMint = true;
+  const mint = currentMint();
+  return say(
+    `<b>Token</b>\n${mint ? `<code>${mint}</code>` : "nenhum definido"}\n\nCole o endereço do token (CA) para trocar.`,
+    [["Comprar", "Menu"]],
+  );
+}
+
+async function useMint(address: string) {
+  const mint = new PublicKey(address);
+  setMint(mint);
+  setSetting("mint", mint.toBase58());
+  awaitingMint = false;
+  return say(`Token definido:\n<code>${mint.toBase58()}</code>`, [["Comprar", "Menu"]]);
+}
+
+async function askBuySize() {
+  if (!currentMint()) return showToken();
+  return say(
+    `Quanto SOL por carteira? (${mode()})\nOu mande <code>comprar 0.03</code>.`,
+    [BUY_SIZES.map((v): Button => [`${v} SOL`, `buy:${v}`]), ["Cancelar"]],
+  );
+}
+
+async function askBuy(sol: number) {
+  if (!(sol > 0 && sol <= CFG.buyMax * 4)) return say(`Valor fora do limite (0 a ${CFG.buyMax * 4} SOL).`, MENU);
+  const mint = currentMint();
+  if (!mint) return showToken();
+  const plan = await buyPlan(sol);
+  if (!plan.ready.length) return say(`Nenhuma carteira com saldo para ${sol} SOL. Use Saldo.`, MENU);
+  pending = { kind: "buy", sol };
+  return say(
+    `${LIVE ? "" : "[simulação] "}Comprar <b>${sol} SOL</b> em ${plan.ready.length} carteiras` +
+    ` = <b>${plan.total.toFixed(4)} SOL</b>` + (plan.skipped ? `\n${plan.skipped} sem saldo, puladas` : "") +
+    `\ntoken <code>${mint}</code>`,
+    [["Confirmar", "Cancelar"]],
+  );
+}
+
+async function doBuy(sol: number) {
+  const unlock = lockWalletOperations();
+  try {
+    await say("comprando…");
+    const r = await buyAll(sol, async (m) => { await say(m); });
+    return say(
+      `${LIVE ? "Comprado" : "Simulação:"} ${r.sol.toFixed(4)} SOL em ${r.bought} carteiras` +
+      (r.failed ? ` · ${r.failed} falhas (${r.lastError.slice(0, 120)})` : "") +
+      (r.skipped ? ` · ${r.skipped} sem saldo` : ""),
+      MENU,
+    );
+  } finally {
+    unlock();
+  }
+}
+
+async function doSell() {
+  if (!currentMint()) return showToken();
+  const unlock = lockWalletOperations();
+  try {
+    await say(`vendendo… (${mode()})`);
+    const r = await sellRest(async (m) => { await say(m); });
+    return say(`${LIVE ? "Vendido" : "Simulação: vendido"} em ${r.sold} carteiras${r.failed ? ` · ${r.failed} falhas` : ""}. Use Sacar.`, MENU);
+  } finally {
+    unlock();
+  }
+}
+
 async function handle(text: string) {
+  if (ADDRESS.test(text.trim())) {
+    if (awaitingMint || !currentMint()) return useMint(text.trim());
+    awaitingMint = true;
+    return say(`Trocar token para\n<code>${text.trim()}</code>?\nCole de novo para confirmar ou toque Token.`);
+  }
+
   const [cmd, ...rest] = text.trim().split(/\s+/);
   const arg = rest.join(" ").trim();
 
   const key = text.trim().toLowerCase() === "vender resto" ? "vender resto" : cmd.toLowerCase();
+  if (key.startsWith("buy:")) return askBuy(Number(key.slice(4)));
 
   switch (key) {
     case "/start":
     case "/menu":
-      return say(`HUSH · ${LIVE ? "<b>LIVE</b>" : "simulação"}\nmint <code>${CFG.mint ?? "—"}</code>`, MENU);
+    case "menu":
+      return say(`HUSH · ${mode()}\ntoken <code>${currentMint() ?? "—"}</code>`, MENU);
+
+    case "token":
+    case "/token":
+      return showToken();
+
+    case "comprar":
+    case "/comprar":
+      return arg ? askBuy(Number(arg.replace(",", "."))) : askBuySize();
 
     case "saldo":
       return showBalance();
@@ -95,38 +196,31 @@ async function handle(text: string) {
       configureMaster(arg);
       return say(`Master: <code>${arg}</code>`);
 
-    case "/mint": {
-      const mint = new PublicKey(arg);
-      setMint(mint);
-      setSetting("mint", mint.toBase58());
-      return say(`Token: <code>${mint.toBase58()}</code>`, MENU);
-    }
+    case "/mint":
+      if (!arg) return showToken();
+      return useMint(arg);
 
     case "sacar":
       return askSweep();
 
-    case "confirmar":
-      if (!pending) return say("Nada pendente.");
-      pending = false;
-      return doSweep();
+    case "confirmar": {
+      const p = pending;
+      pending = null;
+      if (!p) return say("Nada pendente.");
+      return p.kind === "buy" ? doBuy(p.sol) : doSweep();
+    }
 
     case "cancelar":
-      pending = false;
+      pending = null;
+      awaitingMint = false;
       return say("Cancelado.", MENU);
 
     case "vender resto":
-      try {
-        requireMint();
-      } catch {
-        return say("Mande /mint ENDEREÇO primeiro.");
-      }
-      await say("vendendo…");
-      return sellRest(async (m) => { await say(m); }).then((r) =>
-        say(`Vendido em ${r.sold} carteiras${r.failed ? ` · ${r.failed} falhas` : ""}. Use Sacar.`, MENU));
+      return doSell();
 
     case "status": {
       const b = await balances();
-      return say(`mint <code>${CFG.mint ?? "—"}</code>\nSOL <b>${b.total.toFixed(4)}</b>\nmodo ${LIVE ? "LIVE" : "simulação"}`, MENU);
+      return say(`token <code>${currentMint() ?? "—"}</code>\nSOL <b>${b.total.toFixed(4)}</b> em ${b.rows.length} carteiras\nmodo ${mode()}`, MENU);
     }
 
     default:
