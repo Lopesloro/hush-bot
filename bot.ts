@@ -2,7 +2,7 @@ import { Keypair } from "@solana/web3.js";
 import { getAssociatedTokenAddress } from "@solana/spl-token";
 import { CFG, LIVE } from "./config.js";
 import { conn, sleep, rand, randInt, chance, log } from "./lib.js";
-import { buy, sell, requireMint } from "./pump.js";
+import { buy, sell, mintTokenProgram, requireMint } from "./pump.js";
 import { record } from "./risk.js";
 
 import { lockWalletOperations } from "./db.js";
@@ -34,12 +34,14 @@ async function doBuy(w: Keypair) {
 }
 
 async function doSell(w: Keypair, pct: number) {
-  const ata = await getAssociatedTokenAddress(requireMint(), w.publicKey);
+  const mint = requireMint();
+  const program = await mintTokenProgram(mint);
+  const ata = await getAssociatedTokenAddress(mint, w.publicKey, false, program);
   const b = await conn.getTokenAccountBalance(ata).catch(() => null);
   if (!b || !Number(b.value.amount)) return;
   const amount = BigInt(Math.floor(Number(b.value.amount) * pct));
   if (amount === 0n) return;
-  const sig = await sell(w, amount);
+  const sig = await sell(w, amount, undefined, program);
   log(`SELL ${w.publicKey.toBase58().slice(0, 8)} ${(pct * 100).toFixed(0)}% ${sig}`);
 }
 
