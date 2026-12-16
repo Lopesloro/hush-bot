@@ -56,11 +56,11 @@ export async function sendFast(w: Keypair, ix: (TransactionInstruction | Transac
   return submitFast(conn, tx, w, { operation: "sell", fee });
 }
 
-export async function send(w: Keypair, ix: (TransactionInstruction | Transaction)[]): Promise<string> {
+export async function send(w: Keypair, ix: (TransactionInstruction | Transaction)[], units = randInt(CFG.cuMin, CFG.cuMax)): Promise<string> {
   if (!LIVE) return "dry";
   await assertMainnet(conn);
   const prepared = await prepareTransaction(conn, w.publicKey, [
-    ComputeBudgetProgram.setComputeUnitLimit({ units: randInt(CFG.cuMin, CFG.cuMax) }),
+    ComputeBudgetProgram.setComputeUnitLimit({ units }),
     ComputeBudgetProgram.setComputeUnitPrice({ microLamports: randInt(CFG.feeMin, CFG.feeMax) }),
     ...ix.flatMap((item) => "instructions" in item ? item.instructions : [item]),
   ]);
