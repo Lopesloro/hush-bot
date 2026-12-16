@@ -89,7 +89,7 @@ export async function buy(w: Keypair, sol: number, slippagePct = legacyBuySlippa
     slippage: slippagePct,
     tokenProgram,
   });
-  return send(w, ix);
+  return send(w, ix, tokenProgram.equals(TOKEN_2022_PROGRAM_ID) ? CFG.cuMax : undefined);
 }
 
 export async function sell(w: Keypair, amount: bigint, slippagePct = legacySellSlippage, program?: PublicKey) {
