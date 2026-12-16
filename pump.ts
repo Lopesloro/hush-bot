@@ -42,7 +42,10 @@ async function meta() {
   return cache;
 }
 
-export async function buy(w: Keypair, sol: number, slippagePct = CFG.slippagePct) {
+const legacyBuySlippage = CFG.slippagePct;
+const legacySellSlippage = CFG.slippagePct * 1.6;
+
+export async function buy(w: Keypair, sol: number, slippagePct = legacyBuySlippage) {
   const mint = requireMint();
   const [{ global, feeConfig }, st] = await Promise.all([
     meta(),
@@ -60,7 +63,7 @@ export async function buy(w: Keypair, sol: number, slippagePct = CFG.slippagePct
     amount: getBuyTokenAmountFromSolAmount({
       global,
       feeConfig,
-      mintSupply: null,
+      mintSupply: st.bondingCurve.tokenTotalSupply,
       bondingCurve: st.bondingCurve,
       amount: solAmount,
       quoteMint: NATIVE_MINT,
@@ -71,7 +74,7 @@ export async function buy(w: Keypair, sol: number, slippagePct = CFG.slippagePct
   return send(w, ix);
 }
 
-export async function sell(w: Keypair, amount: bigint, slippagePct = CFG.slippagePct * 1.6) {
+export async function sell(w: Keypair, amount: bigint, slippagePct = legacySellSlippage) {
   const mint = requireMint();
   const [{ global, feeConfig }, st] = await Promise.all([
     meta(),
@@ -94,7 +97,8 @@ export async function sell(w: Keypair, amount: bigint, slippagePct = CFG.slippag
     }),
     slippage: slippagePct,
     tokenProgram: TOKEN_PROGRAM_ID,
-    mayhemMode: false,
+    mayhemMode: st.bondingCurve.isMayhemMode,
+    cashback: st.bondingCurve.isCashbackCoin,
   });
   return sendFast(w, ix);
 }
@@ -110,7 +114,11 @@ export async function quote(sol: number) {
 
 export async function curveStatus(mint: PublicKey) {
   const pda = PublicKey.findProgramAddressSync([Buffer.from("bonding-curve"), mint.toBuffer()], PUMP_ID)[0];
-  const acc = await conn.getAccountInfo(pda);
+  const [acc, token] = await conn.getMultipleAccountsInfo([pda, mint], "confirmed");
   if (!acc) return "missing" as const;
-  return acc.data.readUInt8(48) ? ("migrated" as const) : ("active" as const);
+  if (!token?.owner.equals(TOKEN_PROGRAM_ID) || !acc.owner.equals(PUMP_ID)) return "unsupported" as const;
+  const curve = PUMP_SDK.decodeBondingCurve(acc);
+  if (curve.complete) return "migrated" as const;
+  if (!curve.quoteMint.equals(PublicKey.default) && !curve.quoteMint.equals(NATIVE_MINT)) return "unsupported" as const;
+  return "active" as const;
 }

@@ -11,6 +11,7 @@
     <string>--import</string>
     <string>tsx</string>
     <string>tg.ts</string>
+    <!-- Produção sem --limit: o teto por operação de compra depende de CFG.maxSpendSol. -->
     <string>--live</string>
   </array>
   <key>WorkingDirectory</key>

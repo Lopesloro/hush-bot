@@ -14,7 +14,7 @@
     "test:sim": "node --import tsx --test --test-reporter=tap test/simulation.test.ts test/telegram-api.test.ts",
     "telegram:sim": "node --import tsx telegram-sim.ts",
     "telegram:bot": "node --env-file-if-exists=.env.telegram --import tsx telegram-bot.ts",
-    "tg": "node --env-file=.env.telegram --import tsx tg.ts --live",
+    "tg": "node --env-file=.env.telegram --import tsx tg.ts",
     "test:tg": "node --import tsx test/tg-fake.ts",
     "tg:demo": "node --env-file=.env.telegram --import tsx test/tg-demo.ts"
   },
