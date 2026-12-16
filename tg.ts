@@ -180,7 +180,7 @@ async function useMint(mint: PublicKey) {
   const status = await chain.curveStatus(mint);
   if (status === "missing") return say(`Esse endereço não tem curva na pump.fun:\n<code>${mint.toBase58()}</code>`);
   if (status === "migrated") return say(`Esse token já migrou da curva da pump.fun e o bot não opera fora dela:\n<code>${mint.toBase58()}</code>`);
-  if (status === "unsupported") return say("Este bot opera tokens SPL clássicos em curvas cotadas em SOL. Esse token é incompatível.");
+  if (status === "unsupported") return say("Token incompatível. A curva deve ser da pump.fun e cotada em SOL. O bot aceita SPL clássico e Token-2022 sem extensões ou apenas com metadados.");
   if (job) return say(`Não dá para trocar o token durante <b>${job.name}</b>.`);
   setMint(mint);
   setSetting("mint", mint.toBase58());
