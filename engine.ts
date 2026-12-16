@@ -1,15 +1,14 @@
 import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, type TransactionInstruction } from "@solana/web3.js";
-import { TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, createCloseAccountInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
+import { ACCOUNT_SIZE, ExtensionType, getAccountLen, TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, createCloseAccountInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import bs58 from "bs58";
 import { conn, sleep, requireMaster } from "./lib.js";
-import { buy, curveStatus, requireMint, sell } from "./pump.js";
+import { buy, curveStatus, mintTokenProgram, requireMint, sell } from "./pump.js";
 import { CFG, LIVE } from "./config.js";
 import { TradeBlockedError, assertMainnet, hasPendingTransfer, prepareTransaction, refreshPendingTransfers, submitTransaction } from "./transfers.js";
 import { db } from "./db.js";
 import { distributeFunding } from "./funding.js";
 import { loadFarm, getSetting, setSetting, listWallets, requireMasterAddress, walletSecret } from "./wallet-store.js";
 
-const RENT = 2_039_280;
 const DUST = 5_000;
 
 // Ponto único de acesso à pump.fun. O teste falso troca estas funções.
@@ -57,23 +56,24 @@ export async function balances() {
   return { rows, total: rows.reduce((s, r) => s + r.sol, 0) };
 }
 
-async function tokenPosition(mint: PublicKey, owner: PublicKey) {
-  const ata = getAssociatedTokenAddressSync(mint, owner);
+async function tokenPosition(mint: PublicKey, owner: PublicKey, program: PublicKey) {
+  const ata = getAssociatedTokenAddressSync(mint, owner, false, program);
   const accounts = await conn.getTokenAccountsByOwner(owner, { mint }, "finalized");
   let total = 0n, blocked = false;
   for (const { pubkey, account } of accounts.value) {
     const amount = account.data.readBigUInt64LE(64);
     total += amount;
-    if (amount > 0n && (!pubkey.equals(ata) || !account.owner.equals(TOKEN_PROGRAM_ID) || account.data[108] !== 1)) blocked = true;
+    if (amount > 0n && (!pubkey.equals(ata) || !account.owner.equals(program) || account.data[108] !== 1)) blocked = true;
   }
   return { total, blocked };
 }
 
 export async function holdings() {
   const mint = requireMint(), addresses = operational();
+  const program = await mintTokenProgram(mint);
   let wallets = 0, total = 0n;
   for (let i = 0; i < addresses.length; i += 5) {
-    const positions = await Promise.all(addresses.slice(i, i + 5).map(key => tokenPosition(mint, new PublicKey(key))));
+    const positions = await Promise.all(addresses.slice(i, i + 5).map(key => tokenPosition(mint, new PublicKey(key), program)));
     for (const position of positions) {
       if (position.total > 0n) wallets++;
       total += position.total;
@@ -114,6 +114,7 @@ export async function sellPct(pct: number, onTick?: Tick, signal?: AbortSignal) 
   let sold = 0, skipped = 0, lastError = "";
   await begin();
   await checkCurve(mint);
+  const program = await mintTokenProgram(mint);
   const attempts = pct === 1 ? CFG.sellPasses : 1;
   for (let attempt = 0; attempt < attempts && todo.length && !signal?.aborted; attempt++) {
     const retry: string[] = [];
@@ -124,7 +125,7 @@ export async function sellPct(pct: number, onTick?: Tick, signal?: AbortSignal) 
         try {
           if (LIVE && await refreshPendingTransfers(conn, address)) throw new Error("Assinatura pendente de reconciliação");
           const wallet = keyOf(address);
-          const { total: held, blocked } = await tokenPosition(mint, wallet.publicKey);
+          const { total: held, blocked } = await tokenPosition(mint, wallet.publicKey, program);
           if (blocked) throw new TradeBlockedError("Token em conta não associada, congelada ou incompatível");
           const amount = held * BigInt(Math.round(pct * 10_000)) / 10_000n;
           if (!amount) { skipped++; continue; }
@@ -135,11 +136,11 @@ export async function sellPct(pct: number, onTick?: Tick, signal?: AbortSignal) 
             continue;
           }
           if (signal?.aborted) { pending.push(address); continue; }
-          await chain.sell(wallet, amount, slippage(attempt, CFG.slippageSellPct ?? CFG.slippagePct));
+          await chain.sell(wallet, amount, slippage(attempt, CFG.slippageSellPct ?? CFG.slippagePct), program);
           if (LIVE && pct === 1) {
             // Uma ordem já finalizada jamais deve ser repetida por falha de leitura.
             try {
-              if ((await tokenPosition(mint, wallet.publicKey)).total > 0n) {
+              if ((await tokenPosition(mint, wallet.publicKey, program)).total > 0n) {
                 throw new Error("Ainda existe saldo do token após a venda finalizada");
               }
             } catch (error) {
@@ -173,7 +174,9 @@ export async function buyAll(fixedSol?: number, onTick?: Tick, signal?: AbortSig
   const mint = requireMint();
   await begin();
   await checkCurve(mint);
-  const { rows } = await balances();
+  const program = await mintTokenProgram(mint);
+  const accountSize = program.equals(TOKEN_2022_PROGRAM_ID) ? getAccountLen([ExtensionType.ImmutableOwner]) : ACCOUNT_SIZE;
+  const [rent, { rows }] = await Promise.all([conn.getMinimumBalanceForRentExemption(accountSize), balances()]);
   const ceiling = CFG.slippageBuyPct ?? CFG.slippagePct;
   const budget = Math.floor(CFG.maxSpendSol * LAMPORTS_PER_SOL);
   const reserve = buyReserve(ceiling);
@@ -190,12 +193,12 @@ export async function buyAll(fixedSol?: number, onTick?: Tick, signal?: AbortSig
       try {
         if (LIVE && await refreshPendingTransfers(conn, row.pubkey)) throw new Error("Assinatura pendente de reconciliação");
         const wallet = keyOf(row.pubkey);
-        const ata = getAssociatedTokenAddressSync(mint, wallet.publicKey);
+        const ata = getAssociatedTokenAddressSync(mint, wallet.publicKey, false, program);
         for (let attempt = 0; !signal?.aborted; attempt++) {
           const [account, tokenAccount] = await conn.getMultipleAccountsInfo([wallet.publicKey, ata], "confirmed");
           if (signal?.aborted) break;
           if (tokenAccount?.data[108] === 2) throw new TradeBlockedError("Conta de token congelada");
-          const available = (account?.lamports ?? 0) - reserve - (tokenAccount ? 0 : RENT);
+          const available = (account?.lamports ?? 0) - reserve - (tokenAccount ? 0 : rent);
           // Uma compra automática reparte o teto global se os saldos somados o excederem.
           let cap = budget - reserved + maximum;
           if (fixedSol === undefined && total > budget) cap = Math.min(cap, Math.floor(budget * (spendable[index] / total)));
@@ -208,7 +211,7 @@ export async function buyAll(fixedSol?: number, onTick?: Tick, signal?: AbortSig
           maximum = required;
           const tolerance = slippage(attempt, ceiling);
           try {
-            await chain.buy(wallet, amount / LAMPORTS_PER_SOL, tolerance);
+            await chain.buy(wallet, amount / LAMPORTS_PER_SOL, tolerance, program);
             retain = true;
             spent += amount;
             bought++;
