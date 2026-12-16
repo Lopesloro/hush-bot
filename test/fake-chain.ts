@@ -2,12 +2,13 @@
 // Importar só depois de RPC apontar para 127.0.0.1:9: nenhuma chamada sai para a rede.
 import path from "node:path";
 import { ComputeBudgetProgram, Keypair, PublicKey, SystemInstruction, SystemProgram, Transaction } from "@solana/web3.js";
-import { TOKEN_PROGRAM_ID, getAssociatedTokenAddress } from "@solana/spl-token";
+import { MINT_SIZE, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, getAssociatedTokenAddress } from "@solana/spl-token";
 import bs58 from "bs58";
 
 const repo = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 
-export const RENT = 2_039_280;
+export const testProgram = process.env.HUSH_TEST_TOKEN_2022 === "1" ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID;
+export const RENT = testProgram.equals(TOKEN_2022_PROGRAM_ID) ? 2_074_080 : 2_039_280;
 export const RENT_MIN = 890_880;
 export const FEE = 5_000;
 export const PRICE = 30n; // tokens brutos por lamport
@@ -41,7 +42,13 @@ const c = conn as any;
 c.getGenesisHash = async () => "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 c.getMultipleAccountsInfo = async (ks: PublicKey[]) => ks.map((k) => account(k.toBase58()));
 c.getBalance = async (k: PublicKey) => get(k.toBase58());
-c.getAccountInfo = async (k: PublicKey) => account(k.toBase58());
+c.getMinimumBalanceForRentExemption = async (size: number) => (128 + size) * 6960;
+c.getAccountInfo = async (k: PublicKey) => {
+  if (!k.equals(ACTIVE)) return account(k.toBase58());
+  const data = Buffer.alloc(MINT_SIZE);
+  data[45] = 1; // Mint inicializado, sem extensões.
+  return { data, owner: testProgram, lamports: RENT, executable: false };
+};
 c.getTokenAccountBalance = async (k: PublicKey) => {
   const t = tokens.get(k.toBase58());
   if (t === undefined) throw new Error("could not find account");
@@ -67,7 +74,7 @@ c.sendRawTransaction = async (raw: Buffer) => {
         const from = t.fromPubkey.toBase58(), to = t.toPubkey.toBase58();
         setLam(from, get(from) - Number(t.lamports));
         setLam(to, get(to) + Number(t.lamports));
-      } else if (ix.programId.equals(TOKEN_PROGRAM_ID)) {
+      } else if (ix.programId.equals(testProgram)) {
         const acc = ix.keys[0].pubkey.toBase58(), dest = ix.keys[1].pubkey.toBase58();
         if ((tokens.get(acc) ?? -1n) !== 0n) throw new Error("close de conta com token (non-native account can only be closed if its balance is zero)");
         tokens.delete(acc);
@@ -90,22 +97,24 @@ export const { chain, operational, fundingAddress } = await import(path.join(rep
 
 chain.curveStatus = async (m: PublicKey) =>
   m.equals(ACTIVE) ? "active" : m.equals(MIGRATED) ? "migrated" : "missing";
-chain.buy = async (w: Keypair, sol: number) => {
+chain.buy = async (w: Keypair, sol: number, _slippage: number, program: PublicKey) => {
+  if (!program.equals(testProgram)) throw new Error("Programa incorreto na compra");
   const me = w.publicKey.toBase58();
   await wait(delays.buy);
   if (failBuy.has(me)) throw new Error("slippage excedido (falso)");
-  const ata = (await getAssociatedTokenAddress(ACTIVE, w.publicKey)).toBase58();
+  const ata = (await getAssociatedTokenAddress(ACTIVE, w.publicKey, false, testProgram)).toBase58();
   const cost = Math.floor(sol * 1e9) + FEE + (tokens.has(ata) ? 0 : RENT);
   setLam(me, get(me) - cost);
   tokens.set(ata, (tokens.get(ata) ?? 0n) + BigInt(Math.floor(sol * 1e9)) * PRICE);
   return "fake-buy";
 };
-chain.sell = async (w: Keypair, amount: bigint) => {
+chain.sell = async (w: Keypair, amount: bigint, _slippage: number, program: PublicKey) => {
+  if (!program.equals(testProgram)) throw new Error("Programa incorreto na venda");
   const me = w.publicKey.toBase58();
   await wait(delays.sell);
   if (failSell.has(me)) throw new Error("curva ocupada (falso)");
   if (failSellOnce.delete(me)) throw new Error("slippage na venda (falso)");
-  const ata = (await getAssociatedTokenAddress(ACTIVE, w.publicKey)).toBase58();
+  const ata = (await getAssociatedTokenAddress(ACTIVE, w.publicKey, false, testProgram)).toBase58();
   const held = tokens.get(ata) ?? 0n;
   if (amount > held) throw new Error("venda maior que o saldo");
   tokens.set(ata, held - amount);
