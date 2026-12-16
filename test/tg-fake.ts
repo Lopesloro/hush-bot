@@ -37,7 +37,7 @@ globalThis.fetch = (async (url: string, init: any) => {
 }) as any;
 
 // ---------- Solana falsa (test/fake-chain.ts) ----------
-const { RENT, FEE, PRICE, lam, tokens, statuses, failBuy, failSell, failSellOnce, get, setLam, ACTIVE, MIGRATED, chain, operational, fundingAddress, delays } =
+const { testProgram, RENT, FEE, PRICE, lam, tokens, statuses, failBuy, failSell, failSellOnce, get, setLam, ACTIVE, MIGRATED, chain, operational, fundingAddress, delays } =
   await import(path.join(repo, "test/fake-chain.ts"));
 delays.sell = 600; // venda falsa leva 0,6 s, para dar tempo de mandar mensagens durante o job
 
@@ -64,19 +64,19 @@ async function step(name: string, fn: () => Promise<void>) {
 }
 const has = (out: string, re: RegExp) => assert.match(out, re, `saída: ${out.slice(0, 300)}`);
 const wallets = () => operational() as string[];
-const atas = async () => Promise.all(wallets().map(async (w) => (await getAssociatedTokenAddress(ACTIVE, new PublicKey(w))).toBase58()));
+const atas = async () => Promise.all(wallets().map(async (w) => (await getAssociatedTokenAddress(ACTIVE, new PublicKey(w), false, testProgram)).toBase58()));
 const funding = fundingAddress().toBase58();
 assert.equal(funding, MASTER.toBase58());
 const legacyFunding = store.loadFunding().publicKey.toBase58();
 
 const { conn } = await import("../lib.js");
 conn.getTokenAccountsByOwner = async (owner, filter) => {
-  const ata = await getAssociatedTokenAddress(ACTIVE, owner);
+  const ata = await getAssociatedTokenAddress(ACTIVE, owner, false, testProgram);
   const info = await conn.getAccountInfo(ata);
-  const matches = "mint" in filter ? filter.mint.equals(ACTIVE) : filter.programId.equals(TOKEN_PROGRAM_ID);
+  const matches = "mint" in filter ? filter.mint.equals(ACTIVE) : filter.programId.equals(testProgram);
   if (!info || !matches) return { context: { slot: 1 }, value: [] };
   info.data[108] = 1;
-  return { context: { slot: 1 }, value: [{ pubkey: ata, account: { ...info, owner: TOKEN_PROGRAM_ID } }] };
+  return { context: { slot: 1 }, value: [{ pubkey: ata, account: { ...info, owner: testProgram } }] };
 };
 
 await step("ignora mensagem e callback do operador em outro chat", async () => {
@@ -200,13 +200,13 @@ await step("Vender resto depois do Sacar: 1 falha com motivo, resto vende", asyn
   const { TradeBlockedError } = await import("../transfers.js");
   const tolerances: number[] = [];
   const original = chain.sell;
-  chain.sell = async (wallet: Keypair, amount: bigint, tolerance: number) => {
+  chain.sell = async (wallet: Keypair, amount: bigint, tolerance: number, program: PublicKey) => {
     if (wallet.publicKey.toBase58() === address) {
       tolerances.push(tolerance);
       setLam(address, get(address) - 155_000); // falha executada na rede simulada
       throw new TradeBlockedError("curva ocupada (falso)");
     }
-    return original(wallet, amount, tolerance);
+    return original(wallet, amount, tolerance, program);
   };
   failSell.add(address);
   try {
@@ -385,8 +385,8 @@ await step("Comprar calcula o disponível por carteira e protege cinco taxas de 
       return "fake";
     };
     has(await msg("Comprar"), /em 2 carteiras.*1 puladas/);
-    assert.equal(sizes.get(keys[0]), 21_082_045);
-    assert.equal(sizes.get(keys[1]), 9_606_635);
+    assert.equal(sizes.get(keys[0]), testProgram.equals(TOKEN_PROGRAM_ID) ? 21_082_045 : 21_053_520);
+    assert.equal(sizes.get(keys[1]), testProgram.equals(TOKEN_PROGRAM_ID) ? 9_606_635 : 9_578_110);
     assert.ok(!sizes.has(keys[2]));
     has(await msg("Confirmar"), /Nada pendente/);
   } finally { setWalletLimit(undefined); chain.buy = original; }
@@ -478,7 +478,7 @@ await step("saldo fora da conta associada fica pendente e impede Tudo vendido", 
   data[108] = 1;
   setWalletLimit(1);
   conn.getTokenAccountsByOwner = async () => ({ context: { slot: 1 }, value: [{ pubkey: other,
-    account: { data, owner: TOKEN_PROGRAM_ID, executable: false, lamports: RENT } }] });
+    account: { data, owner: testProgram, executable: false, lamports: RENT } }] });
   try {
     assert.deepEqual(await holdings(), { wallets: 1, total: 17n });
     const out = await msg("VENDER TUDO");
