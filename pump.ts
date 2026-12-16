@@ -1,5 +1,5 @@
-import { PublicKey, Keypair } from "@solana/web3.js";
-import { TOKEN_PROGRAM_ID, NATIVE_MINT } from "@solana/spl-token";
+import { PublicKey, Keypair, type AccountInfo } from "@solana/web3.js";
+import { ExtensionType, getExtensionTypes, NATIVE_MINT, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, unpackMint } from "@solana/spl-token";
 import BN from "bn.js";
 import {
   OnlinePumpSdk,
@@ -42,14 +42,32 @@ async function meta() {
   return cache;
 }
 
+function supportedProgram(mint: PublicKey, account: AccountInfo<Buffer> | null) {
+  if (!account) return null;
+  const program = account.owner;
+  if (!program.equals(TOKEN_PROGRAM_ID) && !program.equals(TOKEN_2022_PROGRAM_ID)) return null;
+  const info = unpackMint(mint, account, program);
+  if (!info.isInitialized) return null;
+  const supported = getExtensionTypes(info.tlvData).every(type =>
+    type === ExtensionType.MetadataPointer || type === ExtensionType.TokenMetadata);
+  return supported ? program : null;
+}
+
+export async function mintTokenProgram(mint: PublicKey) {
+  const program = supportedProgram(mint, await conn.getAccountInfo(mint, "confirmed"));
+  if (!program) throw new Error("Programa ou extensões do mint incompatíveis");
+  return program;
+}
+
 const legacyBuySlippage = CFG.slippagePct;
 const legacySellSlippage = CFG.slippagePct * 1.6;
 
-export async function buy(w: Keypair, sol: number, slippagePct = legacyBuySlippage) {
+export async function buy(w: Keypair, sol: number, slippagePct = legacyBuySlippage, program?: PublicKey) {
   const mint = requireMint();
+  const tokenProgram = program ?? await mintTokenProgram(mint);
   const [{ global, feeConfig }, st] = await Promise.all([
     meta(),
-    online.fetchBuyState(mint, w.publicKey),
+    online.fetchBuyState(mint, w.publicKey, tokenProgram),
   ]);
   const solAmount = new BN(Math.floor(sol * 1e9));
   const ix = await PUMP_SDK.buyInstructions({
@@ -69,16 +87,17 @@ export async function buy(w: Keypair, sol: number, slippagePct = legacyBuySlippa
       quoteMint: NATIVE_MINT,
     }),
     slippage: slippagePct,
-    tokenProgram: TOKEN_PROGRAM_ID,
+    tokenProgram,
   });
   return send(w, ix);
 }
 
-export async function sell(w: Keypair, amount: bigint, slippagePct = legacySellSlippage) {
+export async function sell(w: Keypair, amount: bigint, slippagePct = legacySellSlippage, program?: PublicKey) {
   const mint = requireMint();
+  const tokenProgram = program ?? await mintTokenProgram(mint);
   const [{ global, feeConfig }, st] = await Promise.all([
     meta(),
-    online.fetchSellState(mint, w.publicKey),
+    online.fetchSellState(mint, w.publicKey, tokenProgram),
   ]);
   const amt = new BN(amount.toString());
   const ix = await PUMP_SDK.sellInstructions({
@@ -96,7 +115,7 @@ export async function sell(w: Keypair, amount: bigint, slippagePct = legacySellS
       amount: amt,
     }),
     slippage: slippagePct,
-    tokenProgram: TOKEN_PROGRAM_ID,
+    tokenProgram,
     mayhemMode: st.bondingCurve.isMayhemMode,
     cashback: st.bondingCurve.isCashbackCoin,
   });
@@ -116,7 +135,7 @@ export async function curveStatus(mint: PublicKey) {
   const pda = PublicKey.findProgramAddressSync([Buffer.from("bonding-curve"), mint.toBuffer()], PUMP_ID)[0];
   const [acc, token] = await conn.getMultipleAccountsInfo([pda, mint], "confirmed");
   if (!acc) return "missing" as const;
-  if (!token?.owner.equals(TOKEN_PROGRAM_ID) || !acc.owner.equals(PUMP_ID)) return "unsupported" as const;
+  if (!acc.owner.equals(PUMP_ID) || !supportedProgram(mint, token)) return "unsupported" as const;
   const curve = PUMP_SDK.decodeBondingCurve(acc);
   if (curve.complete) return "migrated" as const;
   if (!curve.quoteMint.equals(PublicKey.default) && !curve.quoteMint.equals(NATIVE_MINT)) return "unsupported" as const;
