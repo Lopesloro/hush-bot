@@ -16,7 +16,8 @@
     "telegram:bot": "node --env-file-if-exists=.env.telegram --import tsx telegram-bot.ts",
     "tg": "node --env-file=.env.telegram --import tsx tg.ts",
     "test:tg": "node --import tsx test/tg-fake.ts",
-    "tg:demo": "node --env-file=.env.telegram --import tsx test/tg-demo.ts"
+    "tg:demo": "node --env-file=.env.telegram --import tsx test/tg-demo.ts",
+    "demo": "node --import tsx test/tg-demo.ts --offline"
   },
   "dependencies": {
     "@pump-fun/pump-sdk": "^4.3.1",
