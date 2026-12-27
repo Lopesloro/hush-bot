@@ -6,6 +6,7 @@ const MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 type Pending = { signature: string; raw: Buffer; blockhash: string; expires: number };
 type Metadata = { operation: string; destination?: PublicKey; amount?: bigint | number };
 
+export class PriceRejectedError extends Error {}
 export class TradeBlockedError extends Error {}
 
 export async function assertMainnet(rpc: Connection) {
@@ -60,7 +61,7 @@ async function settle(rpc: Connection, pending: Pending, firstSubmission = false
           mark(signature, "failed", error.transactionError.message);
           const message = error.transactionError.message;
           // Só uma recusa de preço na simulação justifica recalcular a ordem.
-          if (/TooMuchSolRequired|TooLittleSolReceived/.test((error.logs ?? []).join(" "))) throw error;
+          if (/TooMuchSolRequired|TooLittleSolReceived/.test((error.logs ?? []).join(" "))) throw new PriceRejectedError(message);
           throw new TradeBlockedError(message);
         }
         throw new Error(`Envio não comprovado. Assinatura pendente ${signature}`);
