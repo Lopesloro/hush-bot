@@ -95,7 +95,7 @@ async function main() {
   if (values.pair || (values.auto && !existsSync(operatorFile))) {
     const username = autoUsername ?? await api.username(stop.signal);
     const code = randomBytes(8).toString("hex");
-    console.log(`Abra https://t.me/${username} em privado e envie /start ${code}`);
+    console.log(`Abra em privado e toque em Iniciar em até 5 minutos. Não compartilhe o link.\nhttps://t.me/${username}?start=${code}`);
     if (values.auto) setStatus("pronto_para_start", {
       bot: username, command: `/start ${code}`, expiresAt: new Date(Date.now() + 300_000).toISOString(),
     });
@@ -116,7 +116,7 @@ async function main() {
   const operatorId = requiredId("HUSH_TELEGRAM_USER_ID", saved?.userId);
   const chatId = requiredId("HUSH_TELEGRAM_CHAT_ID", saved?.chatId);
   const handle = createTelegramSimulation(operatorId, createPaperMarket(), {
-    chatId, distribution, sessionId: randomUUID(), wallets: readWalletDirectory,
+    chatId, distribution, sessionId: randomUUID(), wallets: existsSync("bot.db") ? readWalletDirectory : undefined,
   });
   if (values["show-menu"]) {
     await api.configureMenu(chatId, stop.signal);
@@ -134,7 +134,7 @@ async function main() {
   } });
 }
 
-main().catch((error: unknown) => {
+await main().catch((error: unknown) => {
   const message = error instanceof Error ? error.message : "Falha no transporte do bot de teste.";
   if (process.argv.includes("--auto")) setStatus("erro", { detail: message });
   console.error(message);
