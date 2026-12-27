@@ -563,6 +563,67 @@ await step("ordem antiga por mensagem ou botão não movimenta fundos", async ()
   }
 });
 
+async function confirmPreview() {
+  const button = sent.find(s => s.markup?.inline_keyboard?.[0]?.[0]?.callback_data?.startsWith("confirm:"));
+  assert.ok(button, "prévia sem botão");
+  const data = button.markup.inline_keyboard[0][0].callback_data;
+  sent.length = 0;
+  await tg.processUpdate({ callback_query: { id: String(++id), from: { id: 42 }, data,
+    message: { date: Math.floor(Date.now() / 1000), chat: { id: 42, type: "private" } } } });
+  await tg.jobIdle();
+  return sent.map(s => s.text).join(" ");
+}
+
+await step("divisão bloqueia saldo baixo e exige confirmação vinculada à prévia", async () => {
+  lam.set(funding, 116347820);
+  has(await msg("/dividir"), /Saldo insuficiente/);
+  assert.equal(get(funding), 116347820);
+  lam.set(funding, 2e9);
+  has(await msg("/dividir"), /40 créditos/);
+  has(await msg("confirmar"), /botão Confirmar/);
+  await msg("cancelar");
+  assert.equal(get(funding), 2e9);
+});
+
+await step("mudança de saldo invalida a divisão antes do envio", async () => {
+  await msg("/dividir");
+  lam.set(funding, 2e9 + 7);
+  has(await confirmPreview(), /Saldo ou taxa mudou/);
+  assert.equal(get(funding), 2e9 + 7);
+});
+
+await step("taxa alterada após a prévia impede o primeiro lote", async () => {
+  const before = get(funding);
+  await msg("/dividir");
+  const quote = conn.getFeeForMessage;
+  conn.getFeeForMessage = async () => ({ context: { slot: 1 }, value: FEE + 1 });
+  try {
+    has(await confirmPreview(), /Saldo ou taxa mudou/);
+    assert.equal(get(funding), before);
+    assert.equal(store.getSetting("active_master_distribution"), undefined);
+  } finally { conn.getFeeForMessage = quote; }
+});
+
+await step("divisão retoma só os lotes restantes e preserva reserva e arredondamento", async () => {
+  const initial = 2e9 + 7;
+  lam.set(funding, initial);
+  for (const w of wallets()) lam.set(w, 0);
+  await msg("/dividir");
+  const send = conn.sendRawTransaction;
+  conn.sendRawTransaction = async (...args) => {
+    const sig = await send.apply(conn, args);
+    await tg.processUpdate({ message: { from: { id: 42 }, chat: { id: 42 }, text: "Parar" } });
+    return sig;
+  };
+  try { has(await confirmPreview(), /5 carteiras.*Interrompido/); }
+  finally { conn.sendRawTransaction = send; }
+  has(await msg("/dividir"), /35 créditos/);
+  has(await confirmPreview(), /35 carteiras/);
+  for (const w of wallets()) assert.equal(get(w), Math.floor((initial - 5e7 - 8 * FEE) / 40));
+  assert.equal(get(funding), 5e7 + 7);
+  assert.equal(store.getSetting("active_master_distribution"), undefined);
+});
+
 // ---------- relatório ----------
 for (const [name, ok, why] of results) console.log(`${ok ? "ok  " : "FAIL"} ${name}${why ? ` — ${why}` : ""}`);
 const failed = results.filter((r) => !r[1]).length;
