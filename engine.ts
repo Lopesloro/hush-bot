@@ -68,6 +68,25 @@ async function tokenPosition(mint: PublicKey, owner: PublicKey, program: PublicK
   return { total, blocked };
 }
 
+// Visão rápida para o painel. A conciliação de vendas usa holdings(),
+// que também procura saldos fora das contas associadas.
+export async function associatedHoldings() {
+  const mint = requireMint();
+  const program = await mintTokenProgram(mint);
+  const keys = operational().map(key =>
+    getAssociatedTokenAddressSync(mint, new PublicKey(key), false, program));
+  let wallets = 0;
+  for (let i = 0; i < keys.length; i += 100) {
+    const batch = keys.slice(i, i + 100);
+    const accounts = await conn.getMultipleAccountsInfo(batch, "finalized");
+    if (accounts.length !== batch.length) throw new Error("Leitura de posições incompleta");
+    for (const account of accounts) {
+      if (account && account.data.readBigUInt64LE(64) > 0n) wallets++;
+    }
+  }
+  return { wallets };
+}
+
 export async function holdings() {
   const mint = requireMint(), addresses = operational();
   const program = await mintTokenProgram(mint);
