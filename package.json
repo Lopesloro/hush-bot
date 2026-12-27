@@ -3,6 +3,7 @@
   "type": "module",
   "private": true,
   "scripts": {
+    "simular:rpc": "node --import tsx simular-rpc.ts",
     "diagnostico": "node --env-file=.env.telegram --import tsx diagnostico.ts",
     "verificar": "npm run typecheck && npm test && npm run test:tg && HUSH_TEST_TOKEN_2022=1 npm run test:tg",
     "probe": "tsx probe.ts",
