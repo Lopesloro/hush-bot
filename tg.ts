@@ -5,7 +5,7 @@ import { db, lockWalletOperations } from "./db.js";
 import { requireMint, setMint } from "./pump.js";
 import { configureMaster, getSetting, requireMasterAddress, setSetting } from "./wallet-store.js";
 import {
-  associatedHoldings, balances, buyAll, chain, fundAll, fundPlan, fundingAddress, fundingBalance, holdings,
+  confirmSplit, previewSplit, type Split, associatedHoldings, balances, buyAll, chain, fundAll, fundPlan, fundingAddress, fundingBalance, holdings,
   operational, setWalletLimit, sellRest, sellPct, sweepToMaster,
 } from "./engine.js";
 import { sleep } from "./lib.js";
@@ -33,7 +33,7 @@ const PENDING_MS = 120_000;
 const ADDRESS = /[1-9A-HJ-NP-Za-km-z]{32,44}/g;
 const PUBLIC_RPC = CFG.rpc.includes("api.mainnet-beta.solana.com");
 
-let pending: { at: number; id: string } | null = null;
+let pending: { at: number; id: string; split?: Split } | null = null;
 let job: { name: string; controller: AbortController } | null = null;
 
 const log = (...a: unknown[]) => console.error(new Date().toISOString(), ...a);
@@ -64,7 +64,8 @@ const keys = (rows: Button[][]) => ({
 
 export const MENU: Button[][] = [
   ["Token", "Comprar"],
-  ["Abastecer", "Saldo"],
+  ["Dividir", "Saldo"],
+  ["Abastecer"],
   ["Vender", "Sacar"],
   ["Status", "Master"],
   ["Parar"],
@@ -120,8 +121,8 @@ function parseNum(raw: string | undefined) {
   return Number.isFinite(n) && n > 0 ? n : NaN;
 }
 
-function ask(text: string) {
-  pending = { id: crypto.randomUUID(), at: Date.now() };
+function ask(text: string, split?: Split) {
+  pending = { id: crypto.randomUUID(), at: Date.now(), split };
   return say(text, [[["Confirmar", `confirm:${pending.id}`], ["Cancelar", `cancel:${pending.id}`]]]);
 }
 
@@ -193,6 +194,28 @@ async function useMint(mint: PublicKey) {
 }
 
 // ---------- abastecer ----------
+
+async function askSplit() {
+  if (job) return say("Há uma operação em andamento.");
+  pending = null;
+  const s = await previewSplit();
+  const sol = (value: number) => (value / 1e9).toFixed(9);
+  return ask(`${mode()} · ${s.plan ? "Retomar divisão" : "Dividir"} em SOL\n` +
+    `Master: ${sol(s.balance)}\n${s.deficit / s.perWallet} créditos de ${sol(s.perWallet)}\n` +
+    `Total a distribuir: ${sol(s.deficit)} · taxas: ${sol(s.fee)}\n` +
+    `Resta na master: ${sol(s.remaining)}\n` +
+    `Custos estimados e reserva por carteira: ${sol(s.costBuffer)} (incluídos no crédito).\n` +
+    "Confirmar distribui os fundos. Não compra tokens.", s);
+}
+
+function doSplit(s: Split) {
+  return runJob("Dividir", async signal => {
+    const r = await confirmSplit(s, signal);
+    if (!LIVE) return "Simulação. Nenhum envio.";
+    return `Distribuído ${r.sentSol.toFixed(9)} SOL em ${r.funded} carteiras.` +
+      (r.stopped ? " Interrompido. Consulte /dividir para retomar." : "");
+  });
+}
 
 async function askFund(sol: number) {
   if (!(sol > 0 && sol <= MAX_FUND)) return say(`Valor por carteira inválido (até ${MAX_FUND} SOL).`);
@@ -333,7 +356,11 @@ export async function handle(text: string) {
 
   if (lower.startsWith("confirm:") || lower.startsWith("cancel:")) {
     const [action, id] = lower.split(":");
-    if (!pending || pending.id !== id) return say("Confirmação de saque vencida.");
+    if (!pending || pending.id !== id) return say("Confirmação vencida.");
+    if (action === "confirm" && pending.split) {
+      const split = takePending()?.split;
+      return split ? doSplit(split) : say("Divisão expirada. Use /dividir novamente.");
+    }
     return handle(action === "confirm" ? "confirmar" : "cancelar");
   }
   switch (cmd) {
@@ -349,6 +376,7 @@ export async function handle(text: string) {
       return rest.length ? doBuy(parseNum(rest[0])) : doBuy();
     case "vender": case "/vender":
       return rest.length ? askSell(parseNum(rest[0])) : sellAllNow();
+    case "dividir": case "/dividir": return askSplit();
     case "abastecer": case "/abastecer":
       return rest.length ? askFund(parseNum(rest[0])) : askFund(CFG.fundPerWallet);
     case "sacar": case "/sacar":
@@ -369,9 +397,10 @@ export async function handle(text: string) {
       job?.controller.abort();
       return say(`Parando <b>${job.name}</b> depois da carteira atual…`, undefined);
     case "confirmar": {
+      if (pending?.split && LIVE && !DEMO) return say("Use o botão Confirmar da prévia de divisão.");
       const p = takePending();
       if (!p) return say("Nada pendente ou a confirmação expirou (2 min). Comece de novo.");
-      return doSweep();
+      return p.split ? doSplit(p.split) : doSweep();
     }
     case "cancelar":
       pending = null;
@@ -387,7 +416,7 @@ export async function handle(text: string) {
 const recordUpdate = db.prepare("INSERT OR IGNORE INTO settings(key, value) VALUES (?, '1')");
 const botId = /^(\d+):/.exec(TOKEN)?.[1] ?? "local";
 function claimFinancialUpdate(u: any, text: string) {
-  if (!LIVE || !/^\/?(?:abastecer|comprar|vender|sellall|confirmar|confirm|buy|sell|fund)(?:$|[\s:])/i.test(text)) return true;
+  if (!LIVE || !/^\/?(?:dividir|abastecer|comprar|vender|sellall|confirmar|confirm|buy|sell|fund)(?:$|[\s:])/i.test(text)) return true;
   // O Telegram data a mensagem original do botão, não o instante do clique.
   const date = (u.message ?? u.callback_query?.message)?.date;
   if (date !== undefined && (!Number.isSafeInteger(date) || Math.abs(Date.now() - date * 1000) > PENDING_MS)) {
