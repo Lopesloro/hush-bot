@@ -246,7 +246,8 @@ function doBuy(sol?: number) {
     const r = await buyAll(sol, tick, signal);
     if (r.bought) await showSellAll();
     return `${LIVE ? "Comprado" : "Simulação:"} ${fmt(r.sol)} SOL em ${r.bought} carteiras` +
-      (r.skipped ? ` · ${r.skipped} puladas por saldo ou teto` : "") + failures(r.failed, r.lastError) + stoppedNote(r.stopped);
+      (r.skipped ? ` · ${r.skipped} puladas por saldo ou teto` : "") + failures(r.failed, r.lastError) + stoppedNote(r.stopped) +
+      (r.paused ? `\nFila interrompida. ${r.unprocessed} carteiras não processadas. Confira /status e assinaturas antes de repetir.` : "");
   });
 }
 
