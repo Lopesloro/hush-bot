@@ -40,7 +40,7 @@ globalThis.fetch = (async (url: string, init: any) => {
 const { testProgram, RENT, FEE, PRICE, lam, tokens, statuses, failBuy, failSell, failSellOnce, get, setLam, ACTIVE, MIGRATED, chain, operational, fundingAddress, delays } =
   await import(path.join(repo, "test/fake-chain.ts"));
 delays.buy = 10;
-delays.sell = 600; // venda falsa leva 0,6 s, para dar tempo de mandar mensagens durante o job
+delays.sell = 12;
 
 const store = await import(path.join(repo, "wallet-store.ts"));
 const { db } = await import(path.join(repo, "db.ts"));
@@ -686,6 +686,89 @@ await step("resposta perdida na segunda assinatura interrompe a fila e bloqueia 
     statuses.set(String(sig), { confirmationStatus: "finalized", slot: 1, err: { cancelled: true } });
     assert.equal(await refreshPendingTransfers(conn, senders[1]), false);
   } finally { chain.buy = originalBuy; conn.sendRawTransaction = originalSend; }
+});
+
+await step("lote assina e envia em série sem esperar finalização individual e exclui falha final", async () => {
+  const { send } = await import("../lib.js");
+  const { setWalletLimit } = await import("../engine.js");
+  const originalBuy = chain.buy, read = conn.getSignatureStatuses, tx = conn.sendRawTransaction;
+  const target = Keypair.generate().publicKey;
+  const sentSigs: string[] = [];
+  const queried: number[] = [];
+  setWalletLimit(3);
+  for (const key of wallets()) lam.set(key, 50_000_000);
+  try {
+    chain.buy = async (w: Keypair, _sol: number, _t: number, _p: PublicKey, signal: AbortSignal, batch: any) =>
+      send(w, [SystemProgram.transfer({ fromPubkey: w.publicKey, toPubkey: target, lamports: 1_000_000 })], 150000, signal, batch);
+    conn.sendRawTransaction = async (...args) => {
+      const sig = await tx.apply(conn, args);
+      sentSigs.push(sig);
+      return sig;
+    };
+    conn.getSignatureStatuses = async (sigs) => {
+      queried.push(sentSigs.length);
+      const state = await read.call(conn, sigs);
+      if (state.value[1]) state.value[1].err = { instruction: 1 };
+      return state;
+    };
+    const out = await msg("comprar 0.01");
+    assert.deepEqual(queried, [3]);
+    assert.equal(new Set(sentSigs).size, 3);
+    has(out, /Comprado 0\.0200 SOL em 2 carteiras\n1 falhas/);
+    has(out, /Intervalo máximo entre envios aceitos/);
+    const states = sentSigs.map(sig => db.prepare("SELECT status FROM wallet_transfers WHERE signature=?").pluck().get(sig));
+    assert.deepEqual(states, ["finalized", "failed", "finalized"]);
+  } finally { setWalletLimit(undefined); conn.getSignatureStatuses = read; conn.sendRawTransaction = tx; chain.buy = originalBuy; }
+});
+
+await step("pendência de venda não vira sucesso nem gera retransmissão", async () => {
+  const { TradeBatch } = await import("../transfers.js");
+  const { sendFast } = await import("../lib.js");
+  const batch = new TradeBatch(), w = Keypair.generate(), target = Keypair.generate().publicKey;
+  lam.set(w.publicKey.toBase58(), 30_000_000);
+  const sig = await sendFast(w, [SystemProgram.transfer({ fromPubkey: w.publicKey, toPubkey: target, lamports: 1_000_000 })], undefined, batch);
+  const original = statuses.get(sig);
+  statuses.set(sig, { ...original, confirmationStatus: "confirmed" });
+  const issues = await batch.finish(conn, 0);
+  assert.ok(issues.has(w.publicKey.toBase58()));
+  assert.equal(db.prepare("SELECT status FROM wallet_transfers WHERE signature=?").pluck().get(sig), "pending");
+  statuses.set(sig, original);
+  assert.equal((await batch.finish(conn, 0)).size, 0);
+  assert.equal(get(target.toBase58()), 1_000_000);
+});
+
+await step("venda envia uma por vez e consulta as três assinaturas juntas", async () => {
+  const { setWalletLimit } = await import("../engine.js");
+  const { sendFast } = await import("../lib.js");
+  const sell = chain.sell, read = conn.getSignatureStatuses;
+  const target = Keypair.generate().publicKey;
+  const order: string[] = [];
+  const queries: number[] = [];
+  let active = 0, peak = 0;
+  setWalletLimit(3);
+  try {
+    const keys = wallets();
+    const accounts = await atas();
+    keys.forEach((key, i) => { lam.set(key, 50_000_000); tokens.set(accounts[i], 100n); });
+    chain.sell = async (w: Keypair, amount: bigint, _t: number, _p: PublicKey, signal: AbortSignal, batch: any) => {
+      peak = Math.max(peak, ++active);
+      const sig = await sendFast(w, [SystemProgram.transfer({ fromPubkey: w.publicKey, toPubkey: target, lamports: 1_000_000 })], signal, batch);
+      const address = w.publicKey.toBase58();
+      order.push(address);
+      tokens.set(accounts[keys.indexOf(address)], 100n - amount);
+      active--;
+      return sig;
+    };
+    conn.getSignatureStatuses = async sigs => {
+      queries.push(sigs.length);
+      return read.call(conn, sigs);
+    };
+    const out = await msg("/vender");
+    has(out, /Vendido 100% em 3 carteiras/);
+    assert.deepEqual(queries, [3]);
+    assert.equal(peak, 1);
+    assert.deepEqual(order, keys);
+  } finally { chain.sell = sell; conn.getSignatureStatuses = read; setWalletLimit(undefined); }
 });
 
 // ---------- relatório ----------
