@@ -5,7 +5,7 @@ import { db, lockWalletOperations } from "./db.js";
 import { requireMint, setMint } from "./pump.js";
 import { configureMaster, getSetting, requireMasterAddress, setSetting } from "./wallet-store.js";
 import {
-  confirmSplit, previewSplit, type Split, associatedHoldings, balances, buyAll, chain, fundAll, fundPlan, fundingAddress, fundingBalance, holdings,
+  confirmSplit, previewSplit, type Split, associatedHoldings, balances, buyAll, chain, fundAll, fundPlan, fundingAddress, fundingBalance,
   operational, setWalletLimit, sellRest, sellPct, sweepToMaster,
 } from "./engine.js";
 import { sleep } from "./lib.js";
@@ -239,6 +239,10 @@ async function askFund(sol: number) {
 
 // ---------- comprar ----------
 
+function timingNote(t: { sent: number; maxMs: number; late: number }) {
+  return t.sent < 2 ? "" : `\nIntervalo máximo entre envios aceitos: ${t.maxMs} ms. Acima de 2 s: ${t.late}/${t.sent - 1}.`;
+}
+
 function doBuy(sol?: number) {
   if (sol !== undefined && !(sol > 0 && sol <= MAX_BUY)) return say("Valor por carteira inválido.");
   if (!currentMint()) return showToken();
@@ -247,7 +251,7 @@ function doBuy(sol?: number) {
     if (r.bought) await showSellAll();
     return `${LIVE ? "Comprado" : "Simulação:"} ${fmt(r.sol)} SOL em ${r.bought} carteiras` +
       (r.skipped ? ` · ${r.skipped} puladas por saldo ou teto` : "") + failures(r.failed, r.lastError) + stoppedNote(r.stopped) +
-      (r.paused ? `\nFila interrompida. ${r.unprocessed} carteiras não processadas. Confira /status e assinaturas antes de repetir.` : "");
+      (r.paused ? `\nFila interrompida. ${r.unprocessed} carteiras não processadas. Confira /status e assinaturas antes de repetir.` : "") + timingNote(r.timing);
   });
 }
 
@@ -266,20 +270,21 @@ async function sellAllNow() {
   if (!currentMint()) return showToken();
   if (job?.name === "Vender tudo") return say("Já está vendendo tudo. Espere terminar.", undefined);
   if (job) {
+    job.controller.abort();
     await say(`Parando <b>${job.name}</b> para vender tudo…`, undefined);
-    job?.controller.abort();
     await jobIdle();
   }
   // Sem return: o loop do Telegram não espera a venda, então o Parar continua funcionando.
   void runJob("Vender tudo", async (signal) => {
     const r = await sellRest(tick, signal);
-    let left: number;
-    try { left = (await holdings()).wallets; }
-    catch {
+    const timing = timingNote(r.timing);
+    const left = r.left;
+    if (!LIVE) return `Simulação: venda em ${r.sold} carteiras. Nenhum envio.`;
+    if (left === null) {
       return `Vendas concluídas em ${r.sold} carteiras. Saldo final indisponível. Consulte Status.` +
-        failures(r.failed, r.lastError) + pendingList(r.pending) + stoppedNote(r.stopped);
+        failures(r.failed, r.lastError) + pendingList(r.pending) + stoppedNote(r.stopped) + timing;
     }
-    const complete = LIVE && !left && !r.pending.length && !r.stopped;
+    const complete = !left && !r.pending.length && !r.stopped;
     if (complete && !r.sold) {
       await say("Nenhuma carteira tem o token. Nada para vender.", NO_BIG);
       return "Saldo de token conferido.";
@@ -287,7 +292,7 @@ async function sellAllNow() {
     if (complete) await say("Tudo vendido.", NO_BIG).catch(() => {});
     return `${LIVE ? "Vendido" : "Simulação: vendido"} 100% em ${r.sold} carteiras em ${r.seconds.toFixed(1)} s.` +
       failures(r.failed, r.lastError) + pendingList(r.pending) + stoppedNote(r.stopped) +
-      (complete ? "\nAgora use Sacar." : `\n${left} carteiras ainda com token. Consulte Status antes de repetir.`);
+      (complete ? "\nAgora use Sacar." : `\n${left} carteiras ainda com token. Consulte Status antes de repetir.`) + timing;
   });
 }
 
@@ -297,7 +302,7 @@ async function askSell(pct: number) {
   return runJob("Vender", async (signal) => {
     const r = pct === 100 ? await sellRest(tick, signal) : await sellPct(pct / 100, tick, signal);
     return `${LIVE ? "Vendido" : "Simulação: vendido"} ${pct}% em ${r.sold} carteiras. ${r.skipped} puladas.` +
-      failures(r.failed, r.lastError) + pendingList(r.pending) + stoppedNote(r.stopped);
+      failures(r.failed, r.lastError) + pendingList(r.pending) + stoppedNote(r.stopped) + timingNote(r.timing);
   });
 }
 
