@@ -28,7 +28,6 @@ export const CFG = {
   slippageStartPct: 12,
   slippageStepPct: 8,
   slippageBuyPct: 22,
-  sellConcurrency: 40,
   fastCu: 150_000,
   fastPriorityMicroLamports: 1_000_000,
   slippageSellPct: 40,
