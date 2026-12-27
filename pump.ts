@@ -62,10 +62,11 @@ export async function mintTokenProgram(mint: PublicKey) {
 const legacyBuySlippage = CFG.slippagePct;
 const legacySellSlippage = CFG.slippagePct * 1.6;
 
-export async function buy(w: Keypair, sol: number, slippagePct = legacyBuySlippage, program?: PublicKey) {
+export async function buy(w: Keypair, sol: number, slippagePct = legacyBuySlippage, program?: PublicKey, signal?: AbortSignal) {
   const tokenProgram = program ?? await mintTokenProgram(requireMint());
   const { ix } = await buildBuy(w.publicKey, sol, slippagePct, tokenProgram);
-  return send(w, ix, CFG.cuMax);
+  signal?.throwIfAborted();
+  return send(w, ix, CFG.cuMax, signal);
 }
 
 async function buildBuy(user: PublicKey, sol: number, slippagePct: number, tokenProgram: PublicKey) {
@@ -162,4 +163,32 @@ export async function curveStatus(mint: PublicKey) {
   if (curve.complete) return "migrated" as const;
   if (!curve.quoteMint.equals(PublicKey.default) && !curve.quoteMint.equals(NATIVE_MINT)) return "unsupported" as const;
   return "active" as const;
+}
+
+// Transações descartáveis, sem assinaturas. A transferência existe somente na
+// simulação para testar uma operacional vazia sem precisar abastecê-la.
+export async function simulateTrade(payer: PublicKey, user: PublicKey) {
+  const { SystemProgram, VersionedTransaction } = await import("@solana/web3.js");
+  const mint = requireMint();
+  const program = await mintTokenProgram(mint);
+  const { ix, st, amount } = await buildBuy(user, CFG.buyMin, CFG.slippageStartPct, program);
+  const sale = await buildSell(user, amount, CFG.slippageStartPct, program, st);
+  const { blockhash } = await conn.getLatestBlockhash();
+  async function simulate(withSale: boolean) {
+    const tx = new Transaction({ feePayer: payer, recentBlockhash: blockhash }).add(
+      ComputeBudgetProgram.setComputeUnitLimit({ units: CFG.cuMax + (withSale ? CFG.fastCu : 0) }),
+      ComputeBudgetProgram.setComputeUnitPrice({ microLamports: CFG.feeMax }),
+      SystemProgram.transfer({ fromPubkey: payer, toPubkey: user, lamports: Math.round(CFG.fundPerWallet * 1e9) }),
+      ...ix, ...(withSale ? sale : []));
+    const unsigned = new VersionedTransaction(tx.compileMessage());
+    const { value } = await conn.simulateTransaction(unsigned, {
+      sigVerify: false, replaceRecentBlockhash: true, commitment: "confirmed",
+    });
+    if (value.err) {
+      const reason = value.logs?.filter(line => /Error|failed|exceeded/i.test(line)).slice(-3).join(" ");
+      throw new Error(`${withSale ? "Ciclo" : "Compra"}: ${JSON.stringify(value.err)} ${reason ?? ""}`);
+    }
+    return value.unitsConsumed;
+  }
+  return { compra: await simulate(false), ciclo: await simulate(true) };
 }
