@@ -4,8 +4,8 @@ import { PublicKey } from "@solana/web3.js";
 import { CFG, LIVE } from "./config.js";
 import { db } from "./db.js";
 import { operational } from "./engine.js";
-import { conn, sleep } from "./lib.js";
-import { curveStatus, setMint, simulateTrade } from "./pump.js";
+import { conn } from "./lib.js";
+import { curveStatus, mintTokenProgram, setMint, simulateTrade } from "./pump.js";
 import { assertMainnet } from "./transfers.js";
 import { getSetting, requireMasterAddress } from "./wallet-store.js";
 
@@ -23,12 +23,16 @@ async function run() {
   if (await curveStatus(mint) !== "active") throw new Error("Curva indisponível.");
   setMint(mint);
   const payer = requireMasterAddress();
+  const program = await mintTokenProgram(mint);
   console.log("Simulação mainnet sem assinatura. Cada cenário começa do estado da rede.");
+  const elapsed: number[] = [];
   for (let i = 0; i < n; i++) {
-    if (i) await sleep(1200);
-    const result = await simulateTrade(payer, new PublicKey(keys[i]));
-    console.log(`${i + 1}/${n} · compra ${result.compra} CU · compra + venda ${result.ciclo} CU`);
+    const start = performance.now();
+    const result = await simulateTrade(payer, new PublicKey(keys[i]), program);
+    elapsed.push(Math.ceil(performance.now() - start));
+    console.log(`${i + 1}/${n} · ${elapsed[i]} ms · compra ${result.compra} CU · compra + venda ${result.ciclo} CU`);
   }
+  console.log(`Duas simulações por carteira · até 2 s: ${elapsed.filter(t => t <= 2000).length}/${n} · máximo: ${Math.max(...elapsed)} ms · média: ${Math.round(elapsed.reduce((a,b) => a+b, 0)/n)} ms`);
 }
 try { await run(); }
 catch (e) {
