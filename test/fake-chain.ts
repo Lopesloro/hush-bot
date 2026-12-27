@@ -38,6 +38,7 @@ function account(s: string) {
 }
 const wait = (ms: number) => (ms ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
 
+const { PriceRejectedError } = await import("../transfers.js");
 const { conn } = await import(path.join(repo, "lib.ts"));
 const c = conn as any;
 c.getGenesisHash = async () => "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
@@ -103,7 +104,7 @@ chain.buy = async (w: Keypair, sol: number, _slippage: number, program: PublicKe
   if (!program.equals(testProgram)) throw new Error("Programa incorreto na compra");
   const me = w.publicKey.toBase58();
   await wait(delays.buy);
-  if (failBuy.has(me)) throw new Error("slippage excedido (falso)");
+  if (failBuy.has(me)) throw new PriceRejectedError("slippage excedido (falso)");
   const ata = (await getAssociatedTokenAddress(ACTIVE, w.publicKey, false, testProgram)).toBase58();
   const cost = Math.floor(sol * 1e9) + FEE + (tokens.has(ata) ? 0 : RENT);
   setLam(me, get(me) - cost);
