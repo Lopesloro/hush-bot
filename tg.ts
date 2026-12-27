@@ -5,7 +5,7 @@ import { db, lockWalletOperations } from "./db.js";
 import { requireMint, setMint } from "./pump.js";
 import { configureMaster, getSetting, requireMasterAddress, setSetting } from "./wallet-store.js";
 import {
-  balances, buyAll, chain, fundAll, fundPlan, fundingAddress, fundingBalance, holdings,
+  associatedHoldings, balances, buyAll, chain, fundAll, fundPlan, fundingAddress, fundingBalance, holdings,
   operational, setWalletLimit, sellRest, sellPct, sweepToMaster,
 } from "./engine.js";
 import { sleep } from "./lib.js";
@@ -19,6 +19,9 @@ function need(name: string) {
 const TOKEN = need("HUSH_TELEGRAM_TOKEN");
 const OPERATOR = Number(need("HUSH_TELEGRAM_USER_ID"));
 const CHAT = Number(need("HUSH_TELEGRAM_CHAT_ID"));
+if (!Number.isSafeInteger(OPERATOR) || OPERATOR <= 0 || OPERATOR !== CHAT) {
+  throw new Error("Use o ID do operador e seu chat privado.");
+}
 const API = `https://api.telegram.org/bot${TOKEN}`;
 
 const { values: args } = parseArgs({ options: { live: { type: "boolean" }, limit: { type: "string" } } });
@@ -45,6 +48,8 @@ async function call(method: string, body: unknown) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(method === "getUpdates" ? 45_000 : 12_000),
+    redirect: "error",
   });
   const json = (await r.json()) as any;
   if (!json.ok) throw new Error(`${method} ${json.error_code}: ${json.description}`);
@@ -192,6 +197,14 @@ async function useMint(mint: PublicKey) {
 async function askFund(sol: number) {
   if (!(sol > 0 && sol <= MAX_FUND)) return say(`Valor por carteira inválido (até ${MAX_FUND} SOL).`);
   return runJob("Abastecer", async (signal) => {
+    // A distribuição nova credita o valor integral a cada carteira. Na retomada
+    // só o plano persistido sabe quais lotes faltam.
+    if (PUBLIC_RPC && !getSetting("active_master_distribution")) {
+      const minimum = Math.round(sol * 1e9) * operational().length / 1e9 + CFG.reserveTotal;
+      if (await fundingBalance() < minimum) {
+        return `Saldo insuficiente. Valor com reserva: ${fmt(minimum)} SOL mais taxas. Nenhum envio.`;
+      }
+    }
     const q = await fundPlan(sol);
     if (!q.enough) return `Falta SOL na master. Mande mais <b>${fmt(q.deficit + q.fee + q.reserve - q.balance)} SOL</b> para <code>${fundingAddress().toBase58()}</code>.`;
     if (signal.aborted) return "Abastecimento interrompido. 0 carteiras financiadas.";
@@ -291,12 +304,12 @@ async function showBalance() {
 async function showStatus() {
   const mint = currentMint();
   const curve = mint ? await chain.curveStatus(new PublicKey(mint)) : null;
-  const h = mint ? await holdings() : null;
+  const h = mint ? await associatedHoldings() : null;
   const b = await balances();
   return say(
     `modo ${mode()}${job ? ` · rodando <b>${job.name}</b>` : ""}\n` +
     `token <code>${mint ?? "—"}</code>${curve ? ` (${curve === "active" ? "na curva" : curve})` : ""}\n` +
-    (h ? `token em ${h.wallets} carteiras\n` : "") +
+    (h ? `token em ${h.wallets} carteiras (contas associadas)\n` : "") +
     `principal ${fmt(await fundingBalance())} SOL\ncarteiras ${fmt(b.total)} SOL em ${b.rows.length}\n` +
     `master <code>${requireMasterAddress().toBase58()}</code>` +
     (PUBLIC_RPC ? "\n⚠️ RPC pública: coloque RPC= no .env.telegram" : ""),
@@ -374,7 +387,12 @@ export async function handle(text: string) {
 const recordUpdate = db.prepare("INSERT OR IGNORE INTO settings(key, value) VALUES (?, '1')");
 const botId = /^(\d+):/.exec(TOKEN)?.[1] ?? "local";
 function claimFinancialUpdate(u: any, text: string) {
-  if (!LIVE || !/^\/?(?:abastecer|comprar|vender|sellall|confirmar|confirm|buy|sell|fund)(?:$|[ :])/i.test(text)) return true;
+  if (!LIVE || !/^\/?(?:abastecer|comprar|vender|sellall|confirmar|confirm|buy|sell|fund)(?:$|[\s:])/i.test(text)) return true;
+  // O Telegram data a mensagem original do botão, não o instante do clique.
+  const date = (u.message ?? u.callback_query?.message)?.date;
+  if (date !== undefined && (!Number.isSafeInteger(date) || Math.abs(Date.now() - date * 1000) > PENDING_MS)) {
+    throw new Error("Ordem ou botão vencido. Abra /menu e envie novamente.");
+  }
   const event = u.callback_query?.id ? `callback:${u.callback_query.id}`
     : u.message?.message_id ? `message:${u.message.message_id}`
     : Number.isSafeInteger(u.update_id) ? `update:${u.update_id}` : null;
@@ -385,13 +403,14 @@ function claimFinancialUpdate(u: any, text: string) {
 export async function processUpdate(u: any) {
   const from = u.message?.from?.id ?? u.callback_query?.from?.id;
   const chat = u.message?.chat?.id ?? u.callback_query?.message?.chat?.id;
-  if (from !== OPERATOR || chat !== CHAT) return;
+  const origin = u.message ?? u.callback_query?.message;
+  if (from !== OPERATOR || chat !== CHAT || (origin?.chat?.type && origin.chat.type !== "private")) return;
   if (u.callback_query) {
     await call("answerCallbackQuery", { callback_query_id: u.callback_query.id }).catch(() => {});
   }
   const text = (u.message?.text ?? u.callback_query?.data ?? "").trim();
   if (!text) return;
-  log("recebido:", text.slice(0, 80));
+  log("recebido:", u.callback_query ? "botão" : "mensagem");
   try {
     // Jobs não são esperados aqui: o loop segue lendo mensagens durante compra/venda/saque.
     if (!claimFinancialUpdate(u, text)) return;
@@ -400,7 +419,7 @@ export async function processUpdate(u: any) {
     if (job && job !== before) return; // esta mensagem iniciou um job: não esperar
     await result;
   } catch (e: any) {
-    log("handle:", text, e?.stack ?? e);
+    log("handle:", e?.name ?? "erro");
     await say(`Falhou: ${String(e?.message ?? e).slice(0, 300)}`).catch((x) => log("say:", x.message));
   }
 }
@@ -412,6 +431,7 @@ async function loop() {
     try {
       const r = await call("getUpdates", { offset, timeout: 30, allowed_updates: ["message", "callback_query"] });
       updates = r.result ?? [];
+      log("poll OK", updates.length);
     } catch (e: any) {
       log("getUpdates:", e.message);
       await sleep(e.message?.includes("409") ? 10_000 : 3_000);
@@ -432,9 +452,9 @@ export function boot() {
 
 export async function start() {
   boot();
-  log(`tg pronto · ${DEMO ? "DEMO" : LIVE ? "REAL" : "simulação"} · rpc ${CFG.rpc.replace(/api-key=[^&]+/, "api-key=***")}`);
-  await say(`HUSH online · ${mode()}\ntoken <code>${currentMint() ?? "—"}</code>`).catch((e) => log("aviso inicial:", e.message));
-  if (currentMint()) await holdings().then(async (h) => { if (h.wallets) await showSellAll(); }).catch((e) => log("holdings inicial:", e.message));
+  log(`tg pronto · ${DEMO ? "DEMO" : LIVE ? "REAL" : "simulação"} · rpc ${PUBLIC_RPC ? "pública" : "personalizada"}`);
+  await say(`HUSH online · ${mode()}${LIVE && !DEMO ? "\nComprar, Vender e Abastecer executam ordens reais ao toque. Botões de ordem valem 2 min. Use /menu para renovar." : ""}\ntoken <code>${currentMint() ?? "—"}</code>`).catch((e) => log("aviso inicial:", e.message));
+  if (currentMint()) await associatedHoldings().then(async (h) => { if (h.wallets) await showSellAll(); }).catch((e) => log("holdings inicial:", e.message));
   await loop();
 }
 
