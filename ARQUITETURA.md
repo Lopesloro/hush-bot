@@ -45,3 +45,26 @@ telegram-bot.ts usa um mercado simulado e pareamento independente.
 A demo de terminal usa test/tg-demo.ts com banco temporário, chaves descartáveis,
 cadeia simulada e transporte local. Sem polling, o terminal encaminha cada linha
 para processUpdate e aguarda o fim do trabalho antes da próxima linha.
+
+## Decisão de 27/12/2026 sobre terminal e serviço
+
+| Opção | SQLite e lockWalletOperations | Telegram |
+| --- | --- | --- |
+| CLI híbrida com socket para comandos e acesso direto ao banco | Dois processos podem disputar a guarda e observar snapshots diferentes | Risco de um segundo consumidor se a CLI iniciar polling |
+| Serviço único com CLI exclusivamente via socket local | Só o serviço abre bot.db e serializa operações | Um consumidor por token, inclusive entre interfaces |
+
+Escolha: serviço único, com socket local para todas as consultas e comandos.
+A CLI não importa db.ts nem tenta assumir a guarda por PID em caso de falha.
+O serviço deve interromper o polling e sinalizar conflito em caso de 409, inclusive em outra máquina.
+
+O protótipo local-control.ts implementa apenas status em Unix. Use
+`node --import tsx local-control.ts serve` e, em outro terminal,
+`node --import tsx local-control.ts status`. O socket fica em ~/.hush-control
+com diretório 0700 do próprio usuário. O protótipo não abre banco, não consome
+updates e não executa ordens. SIGTERM e SIGINT encerram o servidor.
+Se o socket sobreviver a uma queda, recuse o início até verificar a instância.
+Não remova o socket de um serviço ativo. Windows ainda requer IPC com ACL.
+
+O código legado de tg.ts, wallet-cli.ts e dos scripts de carteira continua
+independente. A migração exige centralizar as operações antes de ativar o
+serviço real. O protótipo não impede um processo legado de acessar o banco.
