@@ -8,7 +8,8 @@ export function rpcTransport(isPublic: boolean, request: RpcFetch = fetch,
     const method: string = typeof init?.body === "string" ? JSON.parse(init.body).method ?? "" : "";
     const read = method.startsWith("get") || method === "simulateTransaction";
     const gap = !isPublic ? 0 : method === "getTokenAccountsByOwner" ? 1100
-      : ["getMultipleAccounts", "getLatestBlockhash", "getFeeForMessage", "getGenesisHash", "getBalance", "simulateTransaction"].includes(method) ? 350 : 0;
+      : method === "simulateTransaction" ? 600
+      : ["getMultipleAccounts", "getLatestBlockhash", "getFeeForMessage", "getGenesisHash", "getBalance"].includes(method) ? 350 : 0;
     for (let attempt = 0; ; attempt++) {
       if (read) {
         const now = Date.now();
