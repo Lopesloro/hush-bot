@@ -1,3 +1,4 @@
+import { rpcTransport } from "./rpc-transport.js";
 import { Keypair, Connection, ComputeBudgetProgram, type Transaction, type TransactionInstruction } from "@solana/web3.js";
 import fs from "fs";
 import bs58 from "bs58";
@@ -18,22 +19,10 @@ export function requireUrl(value: string, name: string) {
 
 const rpcUrl = requireUrl(CFG.rpc, "RPC");
 export const publicRpc = new URL(rpcUrl).hostname === "api.mainnet-beta.solana.com";
-const nextRead = new Map<string, number>();
 export const conn = new Connection(rpcUrl, {
   commitment: "confirmed",
-  // Na RPC pública, espaçar leituras por método. Não enfileirar envios assinados.
-  fetch: publicRpc ? async (url, init) => {
-    const method = typeof init?.body === "string" ? JSON.parse(init.body).method : undefined;
-    const gap = method === "getTokenAccountsByOwner" ? 1100
-      : ["getMultipleAccounts", "getLatestBlockhash", "getFeeForMessage", "getGenesisHash", "getBalance"].includes(method) ? 350 : 0;
-    if (gap) {
-      const now = Date.now();
-      const start = Math.max(now, nextRead.get(method) ?? 0);
-      nextRead.set(method, start + gap);
-      if (start > now) await sleep(start - now);
-    }
-    return fetch(url, { ...init, signal: AbortSignal.timeout(20_000) });
-  } : undefined,
+  disableRetryOnRateLimit: true,
+  fetch: rpcTransport(publicRpc),
 });
 export const master = CFG.masterKey
   ? Keypair.fromSecretKey(bs58.decode(CFG.masterKey))
@@ -74,7 +63,7 @@ export async function sendFast(w: Keypair, ix: (TransactionInstruction | Transac
   return submitFast(conn, tx, w, { operation: "sell", fee });
 }
 
-export async function send(w: Keypair, ix: (TransactionInstruction | Transaction)[], units = randInt(CFG.cuMin, CFG.cuMax)): Promise<string> {
+export async function send(w: Keypair, ix: (TransactionInstruction | Transaction)[], units = randInt(CFG.cuMin, CFG.cuMax), signal?: AbortSignal): Promise<string> {
   if (!LIVE) return "dry";
   await assertMainnet(conn);
   const prepared = await prepareTransaction(conn, w.publicKey, [
@@ -82,5 +71,6 @@ export async function send(w: Keypair, ix: (TransactionInstruction | Transaction
     ComputeBudgetProgram.setComputeUnitPrice({ microLamports: randInt(CFG.feeMin, CFG.feeMax) }),
     ...ix.flatMap((item) => "instructions" in item ? item.instructions : [item]),
   ]);
+  signal?.throwIfAborted();
   return submitTransaction(conn, prepared, w, w, { operation: "operation" });
 }
