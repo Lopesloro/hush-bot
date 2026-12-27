@@ -41,7 +41,7 @@ Mantenha o token fora do histórico do terminal e do Git.
 npm run telegram:bot -- --pair
 ```
 
-Abra o chat privado indicado e envie o comando exibido em até cinco minutos.
+Abra o link privado e toque em Iniciar em até cinco minutos. Não compartilhe o link.
 O simulador salva os IDs em `.env.telegram.operator`.
 Use `/menu`, `/saldo`, `/comprar` e `/posicoes` no chat.
 Para encerrar, pressione Ctrl+C no terminal.
