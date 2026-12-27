@@ -22,11 +22,11 @@ npm test
 ## Simulação local
 
 ```sh
-npm run telegram:sim
+npm run demo
 npm run test:tg
 ```
 
-O primeiro comando reproduz um cenário e imprime respostas em JSON.
+Na demo, digite `/saldo`, `/abastecer`, `/comprar`, `/vender`, `/sacar`, `confirmar` e `sair`.
 O segundo testa o controle por mensagens com Telegram e rede simulados.
 Nenhum deles exige token do Telegram ou chave de carteira real.
 
