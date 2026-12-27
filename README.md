@@ -113,7 +113,28 @@ anteriores. A reserva operacional está incluída no crédito. O piso técnico n
 garante uma compra viável. Custos, preço e liquidez podem mudar. Se a execução
 parar, confira /saldo e use /dividir para conferir os lotes restantes.
 
-A RPC pública limita chamadas. O bot reduz a concorrência a duas operações e
-espaça leituras nesse endpoint. A conferência completa pode levar vários minutos
+As compras no Telegram são sequenciais em qualquer RPC. Na RPC pública,
+o bot limita as vendas simultâneas a duas e espaça as leituras. A conferência completa pode levar vários minutos
 numa venda. A tolerância configurada a variação de preço começa em 12% e pode
 chegar a 22% na compra e 40% na venda total. A curva precisa estar ativa.
+
+## Conferir a compra na RPC
+
+Na pasta do projeto, rode `npm run simular:rpc` para uma carteira ou
+`npm run simular:rpc -- 40` para percorrer as 40. Esse comando não inicia o
+Telegram. Ele consulta a mainnet e usa simulateTransaction sem assinar. Cada
+carteira passa por dois cenários independentes. O primeiro inclui um crédito
+simulado da master e uma compra de 0,01 SOL. O segundo inclui também a venda
+do token recebido. O provedor recebe endereços públicos e instruções.
+
+A simulação exige saldo na master para o crédito fictício de uma carteira.
+O estado da rede permanece intacto. A simulação não reproduz o impacto
+acumulado no preço nem o intervalo de confirmação de ordens separadas.
+
+Na compra real, o bot aguarda a finalização da ordem antes de processar a
+próxima carteira. Uma falha temporária de leitura permite até duas novas
+tentativas. O transporte não repete um envio assinado automaticamente.
+Só a rejeição explícita de preço no preflight permite recalcular a compra
+com tolerância maior. Uma resposta incerta interrompe a fila. Use /status
+e confira as assinaturas antes de iniciar nova compra. Um novo comando
+/comprar começa do início e pode comprar de novo nas carteiras já atendidas.
