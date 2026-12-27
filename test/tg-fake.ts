@@ -546,6 +546,23 @@ await step("reentrega do mesmo clique após reinício não debita a master novam
   } finally { setWalletLimit(undefined); }
 });
 
+await step("ordem antiga por mensagem ou botão não movimenta fundos", async () => {
+  const before = get(funding);
+  const date = Math.floor(Date.now() / 1000) - 130;
+  const chat = { id: 42, type: "private" };
+  const from = { id: 42 };
+  for (const update of [
+    { message: { date, chat, from, text: "/abastecer\n0.01" } },
+    { callback_query: { id: "old", from, message: { date, chat }, data: "fund:0.01" } },
+  ]) {
+    sent.length = 0;
+    await tg.processUpdate({ update_id: ++id, ...update });
+    await tg.jobIdle();
+    assert.equal(get(funding), before);
+    assert.ok(sent.some(s => s.text?.includes("vencido")));
+  }
+});
+
 // ---------- relatório ----------
 for (const [name, ok, why] of results) console.log(`${ok ? "ok  " : "FAIL"} ${name}${why ? ` — ${why}` : ""}`);
 const failed = results.filter((r) => !r[1]).length;
