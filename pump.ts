@@ -1,4 +1,4 @@
-import { PublicKey, Keypair, type AccountInfo } from "@solana/web3.js";
+import { PublicKey, Keypair, Transaction, ComputeBudgetProgram, type AccountInfo } from "@solana/web3.js";
 import { ExtensionType, getExtensionTypes, NATIVE_MINT, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, unpackMint } from "@solana/spl-token";
 import BN from "bn.js";
 import {
@@ -63,63 +63,85 @@ const legacyBuySlippage = CFG.slippagePct;
 const legacySellSlippage = CFG.slippagePct * 1.6;
 
 export async function buy(w: Keypair, sol: number, slippagePct = legacyBuySlippage, program?: PublicKey) {
+  const tokenProgram = program ?? await mintTokenProgram(requireMint());
+  const { ix } = await buildBuy(w.publicKey, sol, slippagePct, tokenProgram);
+  return send(w, ix, CFG.cuMax);
+}
+
+async function buildBuy(user: PublicKey, sol: number, slippagePct: number, tokenProgram: PublicKey) {
   const mint = requireMint();
-  const tokenProgram = program ?? await mintTokenProgram(mint);
   const [{ global, feeConfig }, st] = await Promise.all([
     meta(),
-    online.fetchBuyState(mint, w.publicKey, tokenProgram),
+    online.fetchBuyState(mint, user, tokenProgram),
   ]);
-  const solAmount = new BN(Math.floor(sol * 1e9));
+  const solAmount = new BN(Math.round(sol * 1e9));
+  const amount = getBuyTokenAmountFromSolAmount({
+    global, feeConfig, mintSupply: st.bondingCurve.tokenTotalSupply,
+    bondingCurve: st.bondingCurve, amount: solAmount, quoteMint: NATIVE_MINT,
+  });
+  if (amount.lten(0)) throw new Error("Cotação de compra zerada");
   const ix = await PUMP_SDK.buyInstructions({
     global,
     bondingCurveAccountInfo: st.bondingCurveAccountInfo,
     bondingCurve: st.bondingCurve,
     associatedUserAccountInfo: st.associatedUserAccountInfo,
     mint,
-    user: w.publicKey,
+    user,
     solAmount,
-    amount: getBuyTokenAmountFromSolAmount({
-      global,
-      feeConfig,
-      mintSupply: st.bondingCurve.tokenTotalSupply,
-      bondingCurve: st.bondingCurve,
-      amount: solAmount,
-      quoteMint: NATIVE_MINT,
-    }),
+    amount,
     slippage: slippagePct,
     tokenProgram,
   });
-  return send(w, ix, tokenProgram.equals(TOKEN_2022_PROGRAM_ID) ? CFG.cuMax : undefined);
+  return { ix, st, amount };
 }
 
 export async function sell(w: Keypair, amount: bigint, slippagePct = legacySellSlippage, program?: PublicKey) {
   const mint = requireMint();
   const tokenProgram = program ?? await mintTokenProgram(mint);
-  const [{ global, feeConfig }, st] = await Promise.all([
-    meta(),
-    online.fetchSellState(mint, w.publicKey, tokenProgram),
-  ]);
-  const amt = new BN(amount.toString());
-  const ix = await PUMP_SDK.sellInstructions({
+  const st = await online.fetchSellState(mint, w.publicKey, tokenProgram);
+  return sendFast(w, await buildSell(w.publicKey, new BN(amount.toString()), slippagePct, tokenProgram, st));
+}
+
+async function buildSell(user: PublicKey, amt: BN, slippagePct: number, tokenProgram: PublicKey,
+  st: Awaited<ReturnType<typeof online.fetchSellState>>) {
+  const mint = requireMint();
+  const { global, feeConfig } = await meta();
+  const solAmount = getSellSolAmountFromTokenAmount({
+    global, feeConfig, mintSupply: st.bondingCurve.tokenTotalSupply,
+    bondingCurve: st.bondingCurve, amount: amt,
+  });
+  if (solAmount.lten(0)) throw new Error("Cotação de venda zerada");
+  return PUMP_SDK.sellInstructions({
     global,
     bondingCurveAccountInfo: st.bondingCurveAccountInfo,
     bondingCurve: st.bondingCurve,
     mint,
-    user: w.publicKey,
+    user,
     amount: amt,
-    solAmount: getSellSolAmountFromTokenAmount({
-      global,
-      feeConfig,
-      mintSupply: st.bondingCurve.tokenTotalSupply,
-      bondingCurve: st.bondingCurve,
-      amount: amt,
-    }),
+    solAmount,
     slippage: slippagePct,
     tokenProgram,
     mayhemMode: st.bondingCurve.isMayhemMode,
     cashback: st.bondingCurve.isCashbackCoin,
   });
-  return sendFast(w, ix);
+}
+
+// Valida a montagem com a curva atual, sem assinatura e sem supor que o usuário já tem tokens.
+export async function checkInstructions(user: PublicKey) {
+  const mint = requireMint();
+  const status = await curveStatus(mint);
+  if (status !== "active") throw new Error(`Curva indisponível: ${status}`);
+  const program = await mintTokenProgram(mint);
+  const { ix, st, amount } = await buildBuy(user, CFG.buyMin, CFG.slippageStartPct, program);
+  const sale = await buildSell(user, amount, CFG.slippageStartPct, program, st);
+  const { blockhash } = await conn.getLatestBlockhash();
+  function size(instructions: typeof ix) {
+    const tx = new Transaction({ feePayer: user, recentBlockhash: blockhash }).add(
+      ComputeBudgetProgram.setComputeUnitLimit({ units: CFG.cuMax }),
+      ComputeBudgetProgram.setComputeUnitPrice({ microLamports: CFG.feeMax }), ...instructions);
+    return tx.serialize({ requireAllSignatures: false, verifySignatures: false }).length;
+  }
+  return { compraBytes: size(ix), vendaBytes: size(sale) };
 }
 
 export async function quote(sol: number) {
