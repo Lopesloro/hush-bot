@@ -11,6 +11,7 @@ export const testProgram = process.env.HUSH_TEST_TOKEN_2022 === "1" ? TOKEN_2022
 export const RENT = testProgram.equals(TOKEN_2022_PROGRAM_ID) ? 2_074_080 : 2_039_280;
 export const RENT_MIN = 890_880;
 export const FEE = 5_000;
+export let networkCosts = 0;
 export const PRICE = 30n; // tokens brutos por lamport
 export const lam = new Map<string, number>();
 export const tokens = new Map<string, bigint>();
@@ -87,6 +88,7 @@ c.sendRawTransaction = async (raw: Buffer) => {
     throw e;
   }
   const sig = bs58.encode(tx.signature!);
+  networkCosts += FEE;
   statuses.set(sig, { confirmationStatus: "finalized", err: null, slot: 1, confirmations: null });
   return sig;
 };
@@ -106,6 +108,7 @@ chain.buy = async (w: Keypair, sol: number, _slippage: number, program: PublicKe
   const cost = Math.floor(sol * 1e9) + FEE + (tokens.has(ata) ? 0 : RENT);
   setLam(me, get(me) - cost);
   tokens.set(ata, (tokens.get(ata) ?? 0n) + BigInt(Math.floor(sol * 1e9)) * PRICE);
+  networkCosts += FEE;
   return "fake-buy";
 };
 chain.sell = async (w: Keypair, amount: bigint, _slippage: number, program: PublicKey) => {
@@ -119,5 +122,6 @@ chain.sell = async (w: Keypair, amount: bigint, _slippage: number, program: Publ
   if (amount > held) throw new Error("venda maior que o saldo");
   tokens.set(ata, held - amount);
   setLam(me, get(me) + Number(amount / PRICE) - FEE);
+  networkCosts += FEE;
   return "fake-sell";
 };
