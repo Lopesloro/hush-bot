@@ -58,3 +58,25 @@ Arquivos enviados ao chat não são importados.
 Nunca envie chaves, banco de dados ou backups pelo Telegram.
 Proteja o banco e seus arquivos auxiliares, que podem conter chaves.
 Consulte ARQUITETURA.md para identificar origens, destinos e assinantes.
+
+## Serviço real no Mac
+
+O LaunchAgent com.hush.telegram inicia tg.ts com --live no login do usuário.
+Confira o caminho do Node no plist ao trocar de versão. O Mac precisa estar
+acordado, conectado e com a sessão iniciada. Consulte o PID e o último polling.
+
+```sh
+launchctl print gui/$(id -u)/com.hush.telegram
+tail -10 tg.log
+```
+
+Use /menu no chat privado do operador. Comprar, Vender e Abastecer podem
+executar imediatamente. Os botões de ordem expiram dois minutos após a
+publicação da mensagem. Sacar exige confirmação. /parar interrompe o trabalho
+em curso e não desfaz transações já enviadas. /status consulta as contas
+associadas do token. A conferência após a venda inclui contas não associadas.
+
+Para parar o serviço use `launchctl bootout gui/$(id -u)/com.hush.telegram`.
+Para retomá-lo use `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hush.telegram.plist`.
+Não rode uma segunda instância com o mesmo token. O arquivo
+.hush-telegram-status.json pertence apenas ao simulador.
