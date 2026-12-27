@@ -30,4 +30,4 @@ export async function push() {
   for (const c of subs) c.write(`data: ${JSON.stringify(s)}\n\n`);
 }
 
-export const serve = (p = 7777) => app.listen(p, () => console.log(`http://localhost:${p}`));
+export const serve = (p = 7777) => app.listen(p, "127.0.0.1", () => console.log(`http://127.0.0.1:${p}`));
