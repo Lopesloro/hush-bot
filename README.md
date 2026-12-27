@@ -113,8 +113,8 @@ anteriores. A reserva operacional está incluída no crédito. O piso técnico n
 garante uma compra viável. Custos, preço e liquidez podem mudar. Se a execução
 parar, confira /saldo e use /dividir para conferir os lotes restantes.
 
-As compras no Telegram são sequenciais em qualquer RPC. Na RPC pública,
-o bot limita as vendas simultâneas a duas e espaça as leituras. A conferência completa pode levar vários minutos
+Compras e vendas no Telegram usam comandos separados. Cada comando percorre
+as carteiras em sequência. Na RPC pública, o bot espaça as leituras. A conferência completa pode levar vários minutos
 numa venda. A tolerância configurada a variação de preço começa em 12% e pode
 chegar a 22% na compra e 40% na venda total. A curva precisa estar ativa.
 
@@ -131,8 +131,15 @@ A simulação exige saldo na master para o crédito fictício de uma carteira.
 O estado da rede permanece intacto. A simulação não reproduz o impacto
 acumulado no preço nem o intervalo de confirmação de ordens separadas.
 
-Na compra real, o bot aguarda a finalização da ordem antes de processar a
-próxima carteira. Uma falha temporária de leitura permite até duas novas
+Na compra e na venda reais, o bot registra a assinatura e espera o aceite da
+RPC antes de enviar a ordem da carteira seguinte. Várias ordens podem estar
+aguardando finalização ao mesmo tempo. A ordem de execução na rede pode variar.
+O bot confere as assinaturas em lote e exclui falhas e pendências do total de
+sucessos. Parar interrompe novos envios, sem cancelar ordens já transmitidas.
+
+A meta é até dois segundos entre os inícios de envios aceitos. O relatório
+indica o maior intervalo e quantos passaram da meta. O tempo do simulador é
+a duração de dois cenários por carteira. Ele não mede confirmação real. Uma falha temporária de leitura permite até duas novas
 tentativas. O transporte não repete um envio assinado automaticamente.
 Só a rejeição explícita de preço no preflight permite recalcular a compra
 com tolerância maior. Uma resposta incerta interrompe a fila. Use /status
