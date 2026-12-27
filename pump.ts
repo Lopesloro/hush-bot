@@ -1,3 +1,4 @@
+import type { TradeBatch } from "./transfers.js";
 import { PublicKey, Keypair, Transaction, ComputeBudgetProgram, type AccountInfo } from "@solana/web3.js";
 import { ExtensionType, getExtensionTypes, NATIVE_MINT, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, unpackMint } from "@solana/spl-token";
 import BN from "bn.js";
@@ -8,7 +9,7 @@ import {
   getSellSolAmountFromTokenAmount,
 } from "@pump-fun/pump-sdk";
 import { CFG } from "./config.js";
-import { conn, send, sendFast } from "./lib.js";
+import { conn, recentHash, send, sendFast } from "./lib.js";
 
 const PUMP_ID = new PublicKey("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P");
 const online = new OnlinePumpSdk(conn);
@@ -62,11 +63,11 @@ export async function mintTokenProgram(mint: PublicKey) {
 const legacyBuySlippage = CFG.slippagePct;
 const legacySellSlippage = CFG.slippagePct * 1.6;
 
-export async function buy(w: Keypair, sol: number, slippagePct = legacyBuySlippage, program?: PublicKey, signal?: AbortSignal) {
+export async function buy(w: Keypair, sol: number, slippagePct = legacyBuySlippage, program?: PublicKey, signal?: AbortSignal, batch?: TradeBatch) {
   const tokenProgram = program ?? await mintTokenProgram(requireMint());
   const { ix } = await buildBuy(w.publicKey, sol, slippagePct, tokenProgram);
   signal?.throwIfAborted();
-  return send(w, ix, CFG.cuMax, signal);
+  return send(w, ix, CFG.cuMax, signal, batch);
 }
 
 async function buildBuy(user: PublicKey, sol: number, slippagePct: number, tokenProgram: PublicKey) {
@@ -96,11 +97,11 @@ async function buildBuy(user: PublicKey, sol: number, slippagePct: number, token
   return { ix, st, amount };
 }
 
-export async function sell(w: Keypair, amount: bigint, slippagePct = legacySellSlippage, program?: PublicKey) {
+export async function sell(w: Keypair, amount: bigint, slippagePct = legacySellSlippage, program?: PublicKey, signal?: AbortSignal, batch?: TradeBatch) {
   const mint = requireMint();
   const tokenProgram = program ?? await mintTokenProgram(mint);
   const st = await online.fetchSellState(mint, w.publicKey, tokenProgram);
-  return sendFast(w, await buildSell(w.publicKey, new BN(amount.toString()), slippagePct, tokenProgram, st));
+  return sendFast(w, await buildSell(w.publicKey, new BN(amount.toString()), slippagePct, tokenProgram, st), signal, batch);
 }
 
 async function buildSell(user: PublicKey, amt: BN, slippagePct: number, tokenProgram: PublicKey,
@@ -167,13 +168,13 @@ export async function curveStatus(mint: PublicKey) {
 
 // Transações descartáveis, sem assinaturas. A transferência existe somente na
 // simulação para testar uma operacional vazia sem precisar abastecê-la.
-export async function simulateTrade(payer: PublicKey, user: PublicKey) {
+export async function simulateTrade(payer: PublicKey, user: PublicKey, tokenProgram?: PublicKey) {
   const { SystemProgram, VersionedTransaction } = await import("@solana/web3.js");
   const mint = requireMint();
-  const program = await mintTokenProgram(mint);
+  const program = tokenProgram ?? await mintTokenProgram(mint);
   const { ix, st, amount } = await buildBuy(user, CFG.buyMin, CFG.slippageStartPct, program);
   const sale = await buildSell(user, amount, CFG.slippageStartPct, program, st);
-  const { blockhash } = await conn.getLatestBlockhash();
+  const { blockhash } = await recentHash();
   async function simulate(withSale: boolean) {
     const tx = new Transaction({ feePayer: payer, recentBlockhash: blockhash }).add(
       ComputeBudgetProgram.setComputeUnitLimit({ units: CFG.cuMax + (withSale ? CFG.fastCu : 0) }),
