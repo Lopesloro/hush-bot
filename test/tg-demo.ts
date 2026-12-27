@@ -27,7 +27,11 @@ if (offline) {
       throw new Error("Acesso externo bloqueado na demo");
     }
     const { text } = JSON.parse(String(init?.body));
-    console.log(text.replace(/<\/?(b|code|i)>/g, ""));
+    const message = text.replace(/<\/?(b|code|i)>/g, "");
+    if (message.startsWith("Vendido ")) {
+      console.log(message.replace(/ em [0-9.]+ s\./, "."));
+      console.log("Simulação sem variação de preço, sem slippage. Tempo de rede não medido.");
+    } else console.log(message);
     return Response.json({ ok: true, result: {} });
   };
 }
@@ -74,6 +78,9 @@ if (!offline) {
   tg.boot();
   fake.delays.buy = fake.delays.sell = 0;
   console.log("Demo local. Digite /saldo, /abastecer, token, /comprar, /vender, /sacar ou sair.");
+  const principal = fake.fundingAddress().toBase58();
+  const initial = fake.get(principal);
+  const sol = (value: number) => (value / 1e9).toFixed(9);
   let id = 0;
   async function command(text: string) {
     await tg.processUpdate({ update_id: ++id, message: {
@@ -88,6 +95,17 @@ if (!offline) {
     const text = line.trim();
     if (text.toLowerCase() === "sair") break;
     if (text) await command(text);
+  }
+  const final = fake.get(principal);
+  if (fake.tokens.size || [...fake.lam].some(([key, value]) => key !== principal && value > 0)) {
+    console.log("Sessão em aberto. Há contas ou saldos fora da principal.");
+  } else if (fake.networkCosts) {
+    console.log("Sessão simulada em SOL");
+    console.log("Principal inicial", sol(initial));
+    console.log("Resultado antes dos custos", sol(final - initial + fake.networkCosts));
+    console.log("Custos de rede simulados", sol(fake.networkCosts));
+    console.log("Principal final", sol(final));
+    console.log("Resultado líquido", sol(final - initial));
   }
   const { db } = await import("../db.js");
   db.close();
