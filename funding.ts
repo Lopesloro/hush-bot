@@ -54,8 +54,10 @@ export async function distributeFunding(
     }
     if (instructions.length) batches.push({ operation, instructions });
   }
-  const quotes = await Promise.all(batches.map((batch) => prepareTransaction(rpc, funding.publicKey, batch.instructions)));
-  const fee = quotes.reduce((sum, quote) => sum + quote.fee, 0);
+  // Todas as transferências usam uma assinatura, sem prioridade. Revalidar
+  // a taxa de cada lote antes de assinar evita gastar a reserva.
+  const unitFee = batches.length ? (await prepareTransaction(rpc, funding.publicKey, batches[0].instructions)).fee : 0;
+  const fee = batches.length * unitFee;
   const balance = await rpc.getBalance(funding.publicKey, "finalized");
   const reserve = batches.length ? options.reserveLamports : 0;
   options.onQuote({ balance, deficit, fee, reserve });
@@ -69,6 +71,7 @@ export async function distributeFunding(
     if (options.signal?.aborted) break;
     const tx = await prepareTransaction(rpc, funding.publicKey, batch);
     if (options.signal?.aborted) break;
+    if (tx.fee !== unitFee) throw new Error("Taxa alterada. Atualize a prévia antes de retomar.");
     const signature = await submitTransaction(rpc, tx, signer!, signer!, { operation });
     funded += batch.length;
     sentLamports += batch.reduce((sum, ix) => sum + Number(SystemInstruction.decodeTransfer(ix).lamports), 0);
