@@ -4,7 +4,7 @@ import fs from "fs";
 import bs58 from "bs58";
 import { CFG, LIVE } from "./config.js";
 import { Transaction as Tx } from "@solana/web3.js";
-import { assertMainnet, prepareTransaction, submitFast, submitTransaction } from "./transfers.js";
+import { type TradeBatch, assertMainnet, prepareTransaction, submitFast, submitTransaction } from "./transfers.js";
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const rand = (a: number, b: number) => a + Math.random() * (b - a);
@@ -39,9 +39,9 @@ export function log(line: string) {
   fs.appendFileSync("run.log", s + "\n");
 }
 
-// Blockhash compartilhado por 5 s: 40 vendas ao mesmo tempo fazem 1 chamada, não 40.
+// Reutilizar o blockhash por até cinco segundos entre ordens.
 let hashCache: { at: number; value: Promise<{ blockhash: string; lastValidBlockHeight: number }> } | null = null;
-function recentHash() {
+export function recentHash() {
   if (!hashCache || Date.now() - hashCache.at > 5_000) {
     const value = conn.getLatestBlockhash("confirmed");
     hashCache = { at: Date.now(), value };
@@ -51,7 +51,7 @@ function recentHash() {
 }
 
 // A venda usa orçamento fixo, preflight e confirmação finalizada em submitFast.
-export async function sendFast(w: Keypair, ix: (TransactionInstruction | Transaction)[]): Promise<string> {
+export async function sendFast(w: Keypair, ix: (TransactionInstruction | Transaction)[], signal?: AbortSignal, batch?: TradeBatch): Promise<string> {
   if (!LIVE) return "dry";
   const { blockhash, lastValidBlockHeight } = await recentHash();
   const tx = new Tx({ feePayer: w.publicKey, blockhash, lastValidBlockHeight }).add(
@@ -60,17 +60,20 @@ export async function sendFast(w: Keypair, ix: (TransactionInstruction | Transac
     ...ix.flatMap((item) => "instructions" in item ? item.instructions : [item]),
   );
   const fee = 5_000 + Math.ceil((CFG.fastCu * CFG.fastPriorityMicroLamports) / 1_000_000);
-  return submitFast(conn, tx, w, { operation: "sell", fee });
+  signal?.throwIfAborted();
+  return submitFast(conn, tx, w, { operation: "sell", fee, batch });
 }
 
-export async function send(w: Keypair, ix: (TransactionInstruction | Transaction)[], units = randInt(CFG.cuMin, CFG.cuMax), signal?: AbortSignal): Promise<string> {
+export async function send(w: Keypair, ix: (TransactionInstruction | Transaction)[], units = randInt(CFG.cuMin, CFG.cuMax), signal?: AbortSignal, batch?: TradeBatch): Promise<string> {
   if (!LIVE) return "dry";
-  await assertMainnet(conn);
-  const prepared = await prepareTransaction(conn, w.publicKey, [
+  // O engine valida a rede na abertura de cada lote.
+  if (!batch) await assertMainnet(conn);
+  const instructions = [
     ComputeBudgetProgram.setComputeUnitLimit({ units }),
     ComputeBudgetProgram.setComputeUnitPrice({ microLamports: randInt(CFG.feeMin, CFG.feeMax) }),
     ...ix.flatMap((item) => "instructions" in item ? item.instructions : [item]),
-  ]);
+  ];
+  const prepared = await prepareTransaction(conn, w.publicKey, instructions, batch ? await recentHash() : undefined);
   signal?.throwIfAborted();
-  return submitTransaction(conn, prepared, w, w, { operation: "operation" });
+  return submitTransaction(conn, prepared, w, w, { operation: batch ? "buy" : "operation", batch });
 }
