@@ -14,7 +14,23 @@ import { TOKEN_PROGRAM_ID, getAssociatedTokenAddress } from "@solana/spl-token";
 export const DEMO_CA = "ANoTYQFFni2eoUPxJntG7PWXKcpVVjsPNEEGuPNSLHK7";       // token falso ativo na curva
 export const DEMO_MIGRATED = "6dM6gymsxrTHUqFYtxYU8sHrxNaFB9Qh1jMc1p6556y1"; // token falso já migrado
 
-const repo = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+import { createInterface } from "node:readline";
+
+const offline = process.argv.includes("--offline");
+if (offline) {
+  process.argv = process.argv.filter(arg => arg !== "--offline");
+  process.env.HUSH_TELEGRAM_TOKEN = "offline";
+  process.env.HUSH_TELEGRAM_USER_ID = process.env.HUSH_TELEGRAM_CHAT_ID = "42";
+  delete process.env.MINT;
+  globalThis.fetch = async (url, init) => {
+    if (String(url) !== "https://api.telegram.org/botoffline/sendMessage") {
+      throw new Error("Acesso externo bloqueado na demo");
+    }
+    const { text } = JSON.parse(String(init?.body));
+    console.log(text.replace(/<\/?(b|code|i)>/g, ""));
+    return Response.json({ ok: true, result: {} });
+  };
+}
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hush-tg-demo-"));
 process.chdir(tmp);
 const fakeMaster = Keypair.generate();
@@ -25,7 +41,7 @@ process.env.HUSH_FAKE_ACTIVE = DEMO_CA;
 process.env.HUSH_FAKE_MIGRATED = DEMO_MIGRATED;
 if (!process.argv.includes("--live")) process.argv.push("--live");
 
-const fake = await import(path.join(repo, "test/fake-chain.ts"));
+const fake = await import("./fake-chain.js");
 fake.delays.buy = 1500;  // compra falsa leva 1,5 s
 fake.delays.sell = 1000; // venda falsa leva 1 s (o "confirmed" real fica em ~1-2 s)
 
@@ -40,7 +56,7 @@ conn.getTokenAccountsByOwner = async (owner, filter) => {
   return { context: { slot: 1 }, value: [{ pubkey: ata, account: { ...info, owner: TOKEN_PROGRAM_ID } }] };
 };
 
-const store = await import(path.join(repo, "wallet-store.ts"));
+const store = await import("../wallet-store.js");
 store.loadFarm(40);
 store.configureMaster(fakeMaster.publicKey.toBase58());
 fake.lam.set(fake.fundingAddress().toBase58(), 3e9); // principal falsa com 3 SOL
@@ -51,5 +67,28 @@ setInterval(() => {
 }, 5_000).unref();
 
 console.error(new Date().toISOString(), `demo: pasta ${tmp} · CA falso ${DEMO_CA}`);
-const tg = await import(path.join(repo, "tg.ts"));
-await tg.start();
+const tg = await import("../tg.js");
+if (!offline) {
+  await tg.start();
+} else {
+  tg.boot();
+  fake.delays.buy = fake.delays.sell = 0;
+  console.log("Demo local. Digite /saldo, /abastecer, token, /comprar, /vender, /sacar ou sair.");
+  let id = 0;
+  async function command(text: string) {
+    await tg.processUpdate({ update_id: ++id, message: {
+      message_id: id, chat: { id: 42, type: "private" }, from: { id: 42 }, text,
+    } });
+    await tg.jobIdle();
+  }
+  await command("/start");
+  await command(DEMO_CA);
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of lines) {
+    const text = line.trim();
+    if (text.toLowerCase() === "sair") break;
+    if (text) await command(text);
+  }
+  const { db } = await import("../db.js");
+  db.close();
+}
