@@ -80,3 +80,40 @@ Para parar o serviço use `launchctl bootout gui/$(id -u)/com.hush.telegram`.
 Para retomá-lo use `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hush.telegram.plist`.
 Não rode uma segunda instância com o mesmo token. O arquivo
 .hush-telegram-status.json pertence apenas ao simulador.
+
+## Testar pelo terminal sem movimentar SOL
+
+Na pasta do projeto, `npm run verificar` executa a checagem de tipos, a suíte
+geral e os cenários do Telegram para SPL clássico e Token-2022. Os testes usam
+bancos temporários. `npm run demo` abre o terminal interativo com 3 SOL fictícios.
+Para executar o ciclo inteiro de uma vez, use
+
+```sh
+printf '/dividir\nconfirmar\n/comprar\n/vender\n/sacar\nconfirmar\nsair\n' | npm run demo
+```
+
+A demo não usa o preço real. As taxas simuladas são fixas e não preveem o
+resultado financeiro. Na rede real, `npm run diagnostico` consulta a mainnet e
+monta instruções sem assinar ou enviar. Esse comando não abre outro polling.
+Uma saída diferente de zero pode indicar falta de saldo para divisão, ausência de
+token ou falha na consulta. O diagnóstico monta uma venda hipotética com a
+cotação de compra e o estado atual da curva. Não verifica a execução on-chain.
+
+## Dividir pelo Telegram
+
+Use /dividir para ver a prévia. Confira a parcela, o total e a reserva. O botão
+Confirmar da própria prévia autoriza a transferência por até dois minutos.
+Apenas na demo offline é possível confirmar a divisão digitando confirmar.
+Depositar SOL não dispara ordens. Abastecer continua enviando o valor fixo por
+carteira imediatamente. Não use os dois comandos para o mesmo depósito.
+
+A divisão mantém 0,05 SOL na master mais o resto do arredondamento, desconta as
+taxas de distribuição e calcula créditos iguais, independentemente dos saldos
+anteriores. A reserva operacional está incluída no crédito. O piso técnico não
+garante uma compra viável. Custos, preço e liquidez podem mudar. Se a execução
+parar, confira /saldo e use /dividir para conferir os lotes restantes.
+
+A RPC pública limita chamadas. O bot reduz a concorrência a duas operações e
+espaça leituras nesse endpoint. A conferência completa pode levar vários minutos
+numa venda. A tolerância configurada a variação de preço começa em 12% e pode
+chegar a 22% na compra e 40% na venda total. A curva precisa estar ativa.
