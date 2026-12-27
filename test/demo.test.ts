@@ -33,3 +33,17 @@ test("40 carteiras simuladas reconciliam os 128 envios e o saldo final", () => {
   assert.match(result.stdout, /Principal final 2\.999360000/);
   assert.match(result.stdout, /Resultado líquido -0\.000640000/);
 });
+
+test("divisão automática com confirmação e ciclo completo em 40 carteiras", () => {
+  const result = spawnSync(process.execPath, ["--import", "tsx", "test/tg-demo.ts", "--offline"], {
+    input: "/dividir\nconfirmar\n/comprar\n/vender\n/sacar\nconfirmar\nsair\n",
+    encoding: "utf8", timeout: 30000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /40 créditos de 0\.073749000/);
+  assert.match(result.stdout, /Distribuído 2\.949960000 SOL em 40 carteiras/);
+  assert.match(result.stdout, /Comprado [\d.]+ SOL em 40 carteiras/);
+  assert.match(result.stdout, /Vendido 100% em 40 carteiras/);
+  assert.match(result.stdout, /em 40 envios\nrestam 0\.0000/);
+  assert.match(result.stdout, /Principal final 2\.999360000/);
+});
