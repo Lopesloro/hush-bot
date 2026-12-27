@@ -4,7 +4,7 @@ import bs58 from "bs58";
 import { conn, sleep, requireMaster, publicRpc } from "./lib.js";
 import { buy, curveStatus, mintTokenProgram, requireMint, sell } from "./pump.js";
 import { CFG, LIVE } from "./config.js";
-import { TradeBlockedError, assertMainnet, hasPendingTransfer, prepareTransaction, refreshPendingTransfers, submitTransaction } from "./transfers.js";
+import { PriceRejectedError, TradeBlockedError, assertMainnet, hasPendingTransfer, prepareTransaction, refreshPendingTransfers, submitTransaction } from "./transfers.js";
 import { db } from "./db.js";
 import { distributeFunding } from "./funding.js";
 import { loadFarm, getSetting, setSetting, listWallets, requireMasterAddress, walletSecret } from "./wallet-store.js";
@@ -196,62 +196,76 @@ export async function buyAll(fixedSol?: number, onTick?: Tick, signal?: AbortSig
   const program = await mintTokenProgram(mint);
   const accountSize = program.equals(TOKEN_2022_PROGRAM_ID) ? getAccountLen([ExtensionType.ImmutableOwner]) : ACCOUNT_SIZE;
   const [rent, { rows }] = await Promise.all([conn.getMinimumBalanceForRentExemption(accountSize), balances()]);
+  // Bloquear o lote inteiro antes de repetir as primeiras carteiras quando
+  // uma compra anterior ainda tem resultado desconhecido.
+  if (LIVE) {
+    for (const { pubkey } of rows) {
+      if (signal?.aborted) break;
+      if (hasPendingTransfer(pubkey) && await refreshPendingTransfers(conn, pubkey)) {
+        throw new Error("Assinatura pendente de reconciliação. Nenhuma nova compra enviada.");
+      }
+    }
+  }
   const ceiling = CFG.slippageBuyPct ?? CFG.slippagePct;
   const budget = Math.floor(CFG.maxSpendSol * LAMPORTS_PER_SOL);
   const reserve = buyReserve(ceiling);
   const spendable = rows.map(row => Math.max(0, Math.round(row.sol * LAMPORTS_PER_SOL) - reserve));
   const total = spendable.reduce((sum, amount) => sum + amount, 0);
   let reserved = 0, next = 0, bought = 0, skipped = 0, failed = 0, spent = 0, lastError = "";
-  const worker = async () => {
-    while (!signal?.aborted && next < rows.length) {
-      const index = next++;
-      const row = rows[index];
-      let retain = false;
-      let completed = false;
-      let maximum = 0;
-      try {
-        if (LIVE && await refreshPendingTransfers(conn, row.pubkey)) throw new Error("Assinatura pendente de reconciliação");
-        const wallet = keyOf(row.pubkey);
-        const ata = getAssociatedTokenAddressSync(mint, wallet.publicKey, false, program);
-        for (let attempt = 0; !signal?.aborted; attempt++) {
-          const [account, tokenAccount] = await conn.getMultipleAccountsInfo([wallet.publicKey, ata], "confirmed");
-          if (signal?.aborted) break;
-          if (tokenAccount?.data[108] === 2) throw new TradeBlockedError("Conta de token congelada");
-          const available = (account?.lamports ?? 0) - reserve - (tokenAccount ? 0 : rent);
-          // Uma compra automática reparte o teto global se os saldos somados o excederem.
-          let cap = budget - reserved + maximum;
-          if (fixedSol === undefined && total > budget) cap = Math.min(cap, Math.floor(budget * (spendable[index] / total)));
-          const amount = fixedSol === undefined
-            ? Math.floor(Math.min(available, cap) * 100 / (100 + ceiling))
-            : Math.round(fixedSol * LAMPORTS_PER_SOL);
-          const required = Math.ceil(amount * (100 + ceiling) / 100);
-          if (amount <= 0 || required > cap || required > available) { skipped++; break; }
-          reserved += required - maximum;
-          maximum = required;
-          const tolerance = slippage(attempt, ceiling);
-          try {
-            await chain.buy(wallet, amount / LAMPORTS_PER_SOL, tolerance, program);
-            retain = true;
-            spent += amount;
-            bought++;
-            completed = true;
-            break;
-          } catch (e) {
-            if (e instanceof TradeBlockedError || tolerance >= ceiling || hasPendingTransfer(row.pubkey)) throw e;
-          }
+  let paused = false;
+  // A próxima carteira só começa depois da conclusão da anterior.
+  while (!signal?.aborted && next < rows.length) {
+    const index = next++;
+    const row = rows[index];
+    let retain = false;
+    let completed = false;
+    let maximum = 0;
+    try {
+      if (LIVE && await refreshPendingTransfers(conn, row.pubkey)) throw new Error("Assinatura pendente de reconciliação");
+      const wallet = keyOf(row.pubkey);
+      const ata = getAssociatedTokenAddressSync(mint, wallet.publicKey, false, program);
+      for (let attempt = 0; !signal?.aborted; attempt++) {
+        const [account, tokenAccount] = await conn.getMultipleAccountsInfo([wallet.publicKey, ata], "confirmed");
+        if (signal?.aborted) break;
+        if (tokenAccount?.data[108] === 2) throw new TradeBlockedError("Conta de token congelada");
+        const available = (account?.lamports ?? 0) - reserve - (tokenAccount ? 0 : rent);
+        // Uma compra automática reparte o teto global se os saldos somados o excederem.
+        let cap = budget - reserved + maximum;
+        if (fixedSol === undefined && total > budget) cap = Math.min(cap, Math.floor(budget * (spendable[index] / total)));
+        const amount = fixedSol === undefined
+          ? Math.floor(Math.min(available, cap) * 100 / (100 + ceiling))
+          : Math.round(fixedSol * LAMPORTS_PER_SOL);
+        const required = Math.ceil(amount * (100 + ceiling) / 100);
+        if (amount <= 0 || required > cap || required > available) { skipped++; break; }
+        reserved += required - maximum;
+        maximum = required;
+        const tolerance = slippage(attempt, ceiling);
+        try {
+          await chain.buy(wallet, amount / LAMPORTS_PER_SOL, tolerance, program, signal);
+          retain = true;
+          spent += amount;
+          bought++;
+          completed = true;
+          break;
+        } catch (e) {
+          if (!(e instanceof PriceRejectedError) || tolerance >= ceiling || hasPendingTransfer(row.pubkey)) throw e;
         }
-      } catch (e) {
-        failed++;
-        lastError = errText(e);
-        retain = hasPendingTransfer(row.pubkey);
-      } finally {
-        if (!retain) reserved -= maximum;
       }
-      if (completed && bought % 10 === 0 && onTick) await onTick(`compradas ${bought}/${rows.length}`);
+    } catch (e) {
+      retain = hasPendingTransfer(row.pubkey);
+      if (signal?.aborted && !retain && e === signal.reason) break;
+      failed++;
+      lastError = errText(e);
+      if (retain || !(e instanceof PriceRejectedError || e instanceof TradeBlockedError)) {
+        paused = true;
+        break;
+      }
+    } finally {
+      if (!retain) reserved -= maximum;
     }
-  };
-  await Promise.all(Array.from({ length: Math.min(publicRpc ? 2 : CFG.buyConcurrency, rows.length) }, worker));
-  return { bought, skipped, failed, sol: spent / LAMPORTS_PER_SOL, lastError, stopped: !!signal?.aborted };
+    if (completed && bought % 10 === 0 && onTick) await onTick(`compradas ${bought}/${rows.length}`);
+  }
+  return { bought, skipped, failed, paused, unprocessed: rows.length - next, sol: spent / LAMPORTS_PER_SOL, lastError, stopped: !!signal?.aborted };
 }
 
 // ---------- sacar ----------
