@@ -1,10 +1,10 @@
 import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, type TransactionInstruction } from "@solana/web3.js";
 import { ACCOUNT_SIZE, ExtensionType, getAccountLen, TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, createCloseAccountInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import bs58 from "bs58";
-import { conn, sleep, requireMaster, publicRpc } from "./lib.js";
+import { conn, requireMaster } from "./lib.js";
 import { buy, curveStatus, mintTokenProgram, requireMint, sell } from "./pump.js";
 import { CFG, LIVE } from "./config.js";
-import { PriceRejectedError, TradeBlockedError, assertMainnet, hasPendingTransfer, prepareTransaction, refreshPendingTransfers, submitTransaction } from "./transfers.js";
+import { TradeBatch, PriceRejectedError, TradeBlockedError, assertMainnet, hasPendingTransfer, prepareTransaction, refreshPendingTransfers, submitTransaction } from "./transfers.js";
 import { db } from "./db.js";
 import { distributeFunding } from "./funding.js";
 import { loadFarm, getSetting, setSetting, listWallets, requireMasterAddress, walletSecret } from "./wallet-store.js";
@@ -135,54 +135,78 @@ export async function sellPct(pct: number, onTick?: Tick, signal?: AbortSignal) 
   await checkCurve(mint);
   const program = await mintTokenProgram(mint);
   const attempts = pct === 1 ? CFG.sellPasses : 1;
-  for (let attempt = 0; attempt < attempts && todo.length && !signal?.aborted; attempt++) {
+  const batch = new TradeBatch();
+  const submitted: string[] = [];
+  const allAddresses = [...todo];
+  let paused = false;
+  // Antecipar só a consulta da próxima posição, nunca o envio.
+  async function position(address: string) {
+    try {
+      if (LIVE && await refreshPendingTransfers(conn, address)) throw new TradeBlockedError("Assinatura pendente de reconciliação");
+      const wallet = keyOf(address);
+      const held = await tokenPosition(mint, wallet.publicKey, program);
+      if (held.blocked) throw new TradeBlockedError("Token em conta não associada, congelada ou incompatível");
+      const amount = held.total * BigInt(Math.round(pct * 10_000)) / 10_000n;
+      if (amount && await conn.getBalance(wallet.publicKey, "confirmed") < networkFee(CFG.fastCu, CFG.fastPriorityMicroLamports)) {
+        throw new TradeBlockedError("SOL insuficiente para a taxa da venda");
+      }
+      return { wallet, amount };
+    } catch (error) { return { error }; }
+  }
+  for (let attempt = 0; attempt < attempts && todo.length && !signal?.aborted && !paused; attempt++) {
     const retry: string[] = [];
     let next = 0;
-    const worker = async () => {
-      while (!signal?.aborted && next < todo.length) {
-        const address = todo[next++];
-        try {
-          if (LIVE && await refreshPendingTransfers(conn, address)) throw new Error("Assinatura pendente de reconciliação");
-          const wallet = keyOf(address);
-          const { total: held, blocked } = await tokenPosition(mint, wallet.publicKey, program);
-          if (blocked) throw new TradeBlockedError("Token em conta não associada, congelada ou incompatível");
-          const amount = held * BigInt(Math.round(pct * 10_000)) / 10_000n;
-          if (!amount) { skipped++; continue; }
-          if (signal?.aborted) { pending.push(address); continue; }
-          if (await conn.getBalance(wallet.publicKey, "confirmed") < networkFee(CFG.fastCu, CFG.fastPriorityMicroLamports)) {
-            pending.push(address);
-            lastError = "SOL insuficiente para a taxa da venda";
-            continue;
-          }
-          if (signal?.aborted) { pending.push(address); continue; }
-          await chain.sell(wallet, amount, slippage(attempt, CFG.slippageSellPct ?? CFG.slippagePct), program);
-          if (LIVE && pct === 1) {
-            // Uma ordem já finalizada jamais deve ser repetida por falha de leitura.
-            try {
-              if ((await tokenPosition(mint, wallet.publicKey, program)).total > 0n) {
-                throw new Error("Ainda existe saldo do token após a venda finalizada");
-              }
-            } catch (error) {
-              throw new TradeBlockedError(`Conferência da venda: ${errText(error)}`);
-            }
-          }
-          sold++;
-        } catch (e) {
-          lastError = errText(e);
-          if (e instanceof TradeBlockedError || (LIVE && hasPendingTransfer(address))) pending.push(address);
-          else retry.push(address);
-          continue;
+    let reading = position(todo[0]);
+    while (!signal?.aborted && next < todo.length) {
+      const result = await reading;
+      if (signal?.aborted) break;
+      const address = todo[next++];
+      if (next < todo.length) reading = position(todo[next]);
+      try {
+        if ("error" in result) throw result.error;
+        if (!result.amount) { skipped++; continue; }
+        await chain.sell(result.wallet, result.amount, slippage(attempt, CFG.slippageSellPct), program, signal, batch);
+        submitted.push(address);
+      } catch (e) {
+        lastError = errText(e);
+        if (e instanceof PriceRejectedError && !hasPendingTransfer(address)) retry.push(address);
+        else {
+          pending.push(address);
+          if (!(e instanceof TradeBlockedError) || hasPendingTransfer(address)) { paused = true; break; }
         }
-        if (onTick && sold % 10 === 0) await onTick(`vendidas ${sold}`);
+        continue;
       }
-    };
-    await Promise.all(Array.from({ length: Math.min(publicRpc ? 2 : CFG.sellConcurrency, todo.length) }, worker));
+      if (onTick && submitted.length % 10 === 0) void onTick(`Vendas enviadas: ${submitted.length}. Conferindo assinaturas.`);
+    }
     pending.push(...todo.slice(next));
     todo = retry;
-    if (todo.length && attempt + 1 < attempts && !signal?.aborted) await sleep(Math.min(6000, 800 * 2 ** attempt));
   }
   pending.push(...todo);
-  return { sold, skipped, pending, failed: pending.length, lastError, stopped: !!signal?.aborted, seconds: (Date.now() - start) / 1000 };
+  const issues = await batch.finish(conn);
+  // Uma conferência final cobre também as contas não associadas e as
+  // carteiras puladas. Não repetir a varredura inteira no Telegram.
+  let left: number | null = LIVE && pct === 1 ? 0 : null;
+  if (LIVE && pct === 1) {
+    for (const address of allAddresses) {
+      try {
+        const position = await tokenPosition(mint, new PublicKey(address), program);
+        if (position.total > 0n) {
+          if (left !== null) left++;
+          if (!issues.has(address)) issues.set(address, "Ainda existe saldo do token após a venda");
+        }
+      } catch (error) {
+        left = null;
+        if (!issues.has(address)) issues.set(address, "Conferência da venda: " + errText(error));
+      }
+    }
+  }
+  for (const address of submitted) {
+    const issue = issues.get(address);
+    if (issue) { pending.push(address); lastError = issue; continue; }
+    sold++;
+  }
+  return { sold, skipped, pending, paused, left, timing: batch.timing(), failed: pending.length, lastError,
+    stopped: !!signal?.aborted, seconds: (Date.now() - start) / 1000 };
 }
 
 export const sellRest = (onTick?: Tick, signal?: AbortSignal) => sellPct(1, onTick, signal);
@@ -213,7 +237,9 @@ export async function buyAll(fixedSol?: number, onTick?: Tick, signal?: AbortSig
   const total = spendable.reduce((sum, amount) => sum + amount, 0);
   let reserved = 0, next = 0, bought = 0, skipped = 0, failed = 0, spent = 0, lastError = "";
   let paused = false;
-  // A próxima carteira só começa depois da conclusão da anterior.
+  const batch = new TradeBatch();
+  const amounts = new Map<string, number>();
+  // A próxima carteira começa após o aceite da RPC. O teto inclui todas as ordens em trânsito.
   while (!signal?.aborted && next < rows.length) {
     const index = next++;
     const row = rows[index];
@@ -241,8 +267,9 @@ export async function buyAll(fixedSol?: number, onTick?: Tick, signal?: AbortSig
         maximum = required;
         const tolerance = slippage(attempt, ceiling);
         try {
-          await chain.buy(wallet, amount / LAMPORTS_PER_SOL, tolerance, program, signal);
+          await chain.buy(wallet, amount / LAMPORTS_PER_SOL, tolerance, program, signal, batch);
           retain = true;
+          amounts.set(row.pubkey, amount);
           spent += amount;
           bought++;
           completed = true;
@@ -263,9 +290,15 @@ export async function buyAll(fixedSol?: number, onTick?: Tick, signal?: AbortSig
     } finally {
       if (!retain) reserved -= maximum;
     }
-    if (completed && bought % 10 === 0 && onTick) await onTick(`compradas ${bought}/${rows.length}`);
+    if (completed && bought % 10 === 0 && onTick) void onTick(`Compras enviadas: ${bought}/${rows.length}. Conferindo assinaturas.`);
   }
-  return { bought, skipped, failed, paused, unprocessed: rows.length - next, sol: spent / LAMPORTS_PER_SOL, lastError, stopped: !!signal?.aborted };
+  for (const [address, error] of await batch.finish(conn)) {
+    spent -= amounts.get(address) ?? 0;
+    bought--;
+    failed++;
+    lastError = error;
+  }
+  return { bought, skipped, failed, paused, timing: batch.timing(), unprocessed: rows.length - next, sol: spent / LAMPORTS_PER_SOL, lastError, stopped: !!signal?.aborted };
 }
 
 // ---------- sacar ----------
