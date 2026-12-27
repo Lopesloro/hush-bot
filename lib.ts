@@ -16,7 +16,25 @@ export function requireUrl(value: string, name: string) {
   return url;
 }
 
-export const conn = new Connection(requireUrl(CFG.rpc, "RPC"), "confirmed");
+const rpcUrl = requireUrl(CFG.rpc, "RPC");
+export const publicRpc = new URL(rpcUrl).hostname === "api.mainnet-beta.solana.com";
+const nextRead = new Map<string, number>();
+export const conn = new Connection(rpcUrl, {
+  commitment: "confirmed",
+  // Na RPC pública, espaçar leituras por método. Não enfileirar envios assinados.
+  fetch: publicRpc ? async (url, init) => {
+    const method = typeof init?.body === "string" ? JSON.parse(init.body).method : undefined;
+    const gap = method === "getTokenAccountsByOwner" ? 1100
+      : ["getMultipleAccounts", "getLatestBlockhash", "getFeeForMessage", "getGenesisHash", "getBalance"].includes(method) ? 350 : 0;
+    if (gap) {
+      const now = Date.now();
+      const start = Math.max(now, nextRead.get(method) ?? 0);
+      nextRead.set(method, start + gap);
+      if (start > now) await sleep(start - now);
+    }
+    return fetch(url, { ...init, signal: AbortSignal.timeout(20_000) });
+  } : undefined,
+});
 export const master = CFG.masterKey
   ? Keypair.fromSecretKey(bs58.decode(CFG.masterKey))
   : null;
@@ -43,7 +61,7 @@ function recentHash() {
   return hashCache.value;
 }
 
-// Envio rápido para vendas: CU e prioridade fixos e altos, sem simulação, confirma em "confirmed".
+// A venda usa orçamento fixo, preflight e confirmação finalizada em submitFast.
 export async function sendFast(w: Keypair, ix: (TransactionInstruction | Transaction)[]): Promise<string> {
   if (!LIVE) return "dry";
   const { blockhash, lastValidBlockHeight } = await recentHash();
