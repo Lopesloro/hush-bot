@@ -39,6 +39,7 @@ globalThis.fetch = (async (url: string, init: any) => {
 // ---------- Solana falsa (test/fake-chain.ts) ----------
 const { testProgram, RENT, FEE, PRICE, lam, tokens, statuses, failBuy, failSell, failSellOnce, get, setLam, ACTIVE, MIGRATED, chain, operational, fundingAddress, delays } =
   await import(path.join(repo, "test/fake-chain.ts"));
+delays.buy = 10;
 delays.sell = 600; // venda falsa leva 0,6 s, para dar tempo de mandar mensagens durante o job
 
 const store = await import(path.join(repo, "wallet-store.ts"));
@@ -152,7 +153,7 @@ await step("trava ocupada por outro processo bloqueia", async () => {
 await step("Parar interrompe a compra no meio", async () => {
   sent.length = 0;
   const run = tg.processUpdate({ update_id: ++id, message: { chat: { id: 42 }, from: { id: 42 }, text: "buy:0.01" } });
-  await new Promise((r) => setTimeout(r, 1200));
+  await new Promise((r) => setTimeout(r, 100));
   await tg.processUpdate({ update_id: ++id, message: { chat: { id: 42 }, from: { id: 42 }, text: "Saldo" } });
   await tg.processUpdate({ update_id: ++id, message: { chat: { id: 42 }, from: { id: 42 }, text: "buy:0.01" } });
   await tg.processUpdate({ update_id: ++id, message: { chat: { id: 42 }, from: { id: 42 }, text: "Confirmar" } });
@@ -241,6 +242,7 @@ await step("VENDER TUDO vende 100% sem confirmação e repete a que falhou", asy
   assert.ok(bigRemoved(), "botão grande não saiu depois de vender");
 });
 await step("VENDER TUDO durante a compra para a compra e vende o que entrou", async () => {
+  delays.buy = 800;
   for (const w of wallets()) lam.set(w, 30_000_000);
   sent.length = 0;
   const run = tg.processUpdate({ update_id: ++id, message: { chat: { id: 42 }, from: { id: 42 }, text: "comprar 0.01" } });
@@ -248,9 +250,10 @@ await step("VENDER TUDO durante a compra para a compra e vende o que entrou", as
   await tg.processUpdate({ update_id: ++id, message: { chat: { id: 42 }, from: { id: 42 }, text: "VENDER TUDO" } });
   await run; await tg.jobIdle();
   const out = sent.map((s) => s.text).join("\n");
+  delays.buy = 10;
   has(out, /Parando <b>Comprar<\/b>/);
-  has(out, /Comprado 0\.2000 SOL em 20 carteiras[\s\S]*interrompido pelo Parar/);
-  has(out, /Vendido 100% em 20 carteiras/);
+  has(out, /Comprado 0\.0100 SOL em 1 carteiras[\s\S]*interrompido pelo Parar/);
+  has(out, /Vendido 100% em 1 carteiras/);
   assert.equal(await held(), 0);
 });
 await step("VENDER TUDO sem token nas carteiras", async () => {
@@ -345,8 +348,9 @@ await step("--limit 3: compra, venda e saque isolam os três primeiros endereço
     assert.equal(get(legacyFunding), fundingBefore);
   } finally { setWalletLimit(undefined); }
 });
-await step("compra reserva o teto antes das chamadas concorrentes e escala 12/20/22", async () => {
+await step("compra serial respeita o teto e escala 12/20/22", async () => {
   const { CFG } = await import("../config.js");
+  const { PriceRejectedError } = await import("../transfers.js");
   const budget = CFG.maxSpendSol;
   const original = chain.buy;
   const attempts = new Map<string, number[]>();
@@ -359,7 +363,7 @@ await step("compra reserva o teto antes das chamadas concorrentes e escala 12/20
       const values = attempts.get(address) ?? [];
       values.push(tolerance);
       attempts.set(address, values);
-      if (values.length < 3) throw new Error("slippage simulado");
+      if (values.length < 3) throw new PriceRejectedError("slippage simulado");
       return "fake";
     };
     has(await msg("comprar 0.01"), /Comprado 0\.0200 SOL em 2 carteiras/);
@@ -622,6 +626,66 @@ await step("divisão retoma só os lotes restantes e preserva reserva e arredond
   for (const w of wallets()) assert.equal(get(w), Math.floor((initial - 5e7 - 8 * FEE) / 40));
   assert.equal(get(funding), 5e7 + 7);
   assert.equal(store.getSetting("active_master_distribution"), undefined);
+});
+
+await step("40 compras em ordem com no máximo uma em andamento", async () => {
+  const buy = chain.buy;
+  const order: string[] = [];
+  let active = 0, peak = 0;
+  for (const w of wallets()) lam.set(w, 50_000_000);
+  try {
+    chain.buy = async (w: Keypair) => {
+      peak = Math.max(peak, ++active);
+      await new Promise(r => setTimeout(r, 3));
+      order.push(w.publicKey.toBase58());
+      active--;
+      return "fake";
+    };
+    has(await msg("/comprar 0.01"), /em 40 carteiras/);
+    assert.equal(peak, 1);
+    assert.deepEqual(order, wallets());
+  } finally { chain.buy = buy; }
+});
+
+await step("falha da RPC interrompe a fila sem aumentar tolerância ou repetir ordem", async () => {
+  const buy = chain.buy;
+  const attempts: number[] = [];
+  try {
+    chain.buy = async (_: Keypair, sol: number, tolerance: number) => {
+      attempts.push(tolerance);
+      throw new Error("429 Too Many Requests");
+    };
+    has(await msg("/comprar 0.01"), /Fila interrompida.*39 carteiras/);
+    assert.deepEqual(attempts, [12]);
+  } finally { chain.buy = buy; }
+});
+
+await step("resposta perdida na segunda assinatura interrompe a fila e bloqueia novo lote", async () => {
+  const { send } = await import("../lib.js");
+  const { refreshPendingTransfers } = await import("../transfers.js");
+  const originalBuy = chain.buy, originalSend = conn.sendRawTransaction;
+  const target = Keypair.generate().publicKey;
+  const senders: string[] = [];
+  let submitted = 0;
+  try {
+    chain.buy = async (w: Keypair) => {
+      senders.push(w.publicKey.toBase58());
+      return send(w, [SystemProgram.transfer({ fromPubkey: w.publicKey, toPubkey: target, lamports: 1_000_000 })]);
+    };
+    conn.sendRawTransaction = async (...args) => {
+      if (++submitted === 2) throw new Error("resposta perdida");
+      return originalSend.apply(conn, args);
+    };
+    has(await msg("/comprar 0.01"), /Fila interrompida.*38 carteiras/);
+    has(await msg("/comprar 0.01"), /Assinatura pendente de reconciliação/);
+    assert.deepEqual(senders, wallets().slice(0, 2));
+    assert.equal(submitted, 2);
+    assert.equal(get(target.toBase58()), 1_000_000);
+    const sig = db.prepare("SELECT signature FROM wallet_transfers WHERE sender=? AND status='pending'").pluck().get(senders[1]);
+    assert.ok(sig);
+    statuses.set(String(sig), { confirmationStatus: "finalized", slot: 1, err: { cancelled: true } });
+    assert.equal(await refreshPendingTransfers(conn, senders[1]), false);
+  } finally { chain.buy = originalBuy; conn.sendRawTransaction = originalSend; }
 });
 
 // ---------- relatório ----------
