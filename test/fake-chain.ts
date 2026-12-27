@@ -38,7 +38,7 @@ function account(s: string) {
 }
 const wait = (ms: number) => (ms ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
 
-const { PriceRejectedError } = await import("../transfers.js");
+const { PriceRejectedError, TradeBlockedError } = await import("../transfers.js");
 const { conn } = await import(path.join(repo, "lib.ts"));
 const c = conn as any;
 c.getGenesisHash = async () => "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
@@ -58,7 +58,7 @@ c.getTokenAccountBalance = async (k: PublicKey) => {
 };
 c.getLatestBlockhash = async () => ({ blockhash: Keypair.generate().publicKey.toBase58(), lastValidBlockHeight: 1e9 });
 c.getFeeForMessage = async () => ({ value: FEE });
-c.getSignatureStatuses = async ([s]: string[]) => ({ value: [statuses.get(s) ?? null] });
+c.getSignatureStatuses = async (keys: string[]) => ({ value: keys.map(s => statuses.get(s) ?? null) });
 c.getBlockHeight = async () => 1;
 c.confirmTransaction = async () => ({ value: { err: null } });
 c.sendRawTransaction = async (raw: Buffer) => {
@@ -116,8 +116,8 @@ chain.sell = async (w: Keypair, amount: bigint, _slippage: number, program: Publ
   if (!program.equals(testProgram)) throw new Error("Programa incorreto na venda");
   const me = w.publicKey.toBase58();
   await wait(delays.sell);
-  if (failSell.has(me)) throw new Error("curva ocupada (falso)");
-  if (failSellOnce.delete(me)) throw new Error("slippage na venda (falso)");
+  if (failSell.has(me)) throw new TradeBlockedError("curva ocupada (falso)");
+  if (failSellOnce.delete(me)) throw new PriceRejectedError("slippage na venda (falso)");
   const ata = (await getAssociatedTokenAddress(ACTIVE, w.publicKey, false, testProgram)).toBase58();
   const held = tokens.get(ata) ?? 0n;
   if (amount > held) throw new Error("venda maior que o saldo");
