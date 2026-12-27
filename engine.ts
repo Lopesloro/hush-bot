@@ -1,7 +1,7 @@
 import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, type TransactionInstruction } from "@solana/web3.js";
 import { ACCOUNT_SIZE, ExtensionType, getAccountLen, TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, createCloseAccountInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import bs58 from "bs58";
-import { conn, sleep, requireMaster } from "./lib.js";
+import { conn, sleep, requireMaster, publicRpc } from "./lib.js";
 import { buy, curveStatus, mintTokenProgram, requireMint, sell } from "./pump.js";
 import { CFG, LIVE } from "./config.js";
 import { TradeBlockedError, assertMainnet, hasPendingTransfer, prepareTransaction, refreshPendingTransfers, submitTransaction } from "./transfers.js";
@@ -176,7 +176,7 @@ export async function sellPct(pct: number, onTick?: Tick, signal?: AbortSignal) 
         if (onTick && sold % 10 === 0) await onTick(`vendidas ${sold}`);
       }
     };
-    await Promise.all(Array.from({ length: Math.min(CFG.sellConcurrency, todo.length) }, worker));
+    await Promise.all(Array.from({ length: Math.min(publicRpc ? 2 : CFG.sellConcurrency, todo.length) }, worker));
     pending.push(...todo.slice(next));
     todo = retry;
     if (todo.length && attempt + 1 < attempts && !signal?.aborted) await sleep(Math.min(6000, 800 * 2 ** attempt));
@@ -250,7 +250,7 @@ export async function buyAll(fixedSol?: number, onTick?: Tick, signal?: AbortSig
       if (completed && bought % 10 === 0 && onTick) await onTick(`compradas ${bought}/${rows.length}`);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(CFG.buyConcurrency, rows.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(publicRpc ? 2 : CFG.buyConcurrency, rows.length) }, worker));
   return { bought, skipped, failed, sol: spent / LAMPORTS_PER_SOL, lastError, stopped: !!signal?.aborted };
 }
 
@@ -315,11 +315,54 @@ export async function fundingBalance() {
 
 type FundQuote = { balance: number; deficit: number; fee: number; reserve: number };
 
-async function runFunding(perWallet: number, live: boolean, signal?: AbortSignal) {
+export type Split = FundQuote & {
+  keys: string[]; perWallet: number; remaining: number; costBuffer: number; plan?: string;
+};
+
+export async function previewSplit(): Promise<Split> {
+  await assertMainnet(conn);
+  const keys = operational();
+  if (!keys.length) throw new Error("Sem carteiras operacionais.");
+  const plan = getSetting("active_master_distribution");
+  const saved = plan ? Number(JSON.parse(JSON.parse(plan).spec)[1]) : undefined;
+  const address = fundingAddress();
+  if (hasPendingTransfer(address.toBase58()) && await refreshPendingTransfers(conn, address.toBase58())) {
+    throw new Error("Transferência anterior pendente. Aguarde a reconciliação.");
+  }
+  let quote: FundQuote | undefined;
+  await distributeFunding(conn, { publicKey: address }, keys.map(k => new PublicKey(k)), {
+    live: false, equalCredits: true, targetLamports: saved ?? 1,
+    reserveLamports: Math.round(CFG.reserveTotal * LAMPORTS_PER_SOL),
+    onQuote(q) { quote = q; }, onFinalized() {},
+  });
+  if (!quote || !Number.isSafeInteger(quote.balance)) throw new Error("Saldo indisponível.");
+  const { balance, fee, reserve } = quote;
+  const perWallet = saved ?? Math.floor((balance - reserve - fee) / keys.length);
+  const deficit = plan ? quote.deficit : perWallet * keys.length;
+  const remaining = balance - deficit - fee;
+  const rent = await conn.getMinimumBalanceForRentExemption(getAccountLen([ExtensionType.ImmutableOwner]));
+  const costBuffer = buyReserve(CFG.slippageBuyPct) + rent + 5_000;
+  if (plan && !deficit) throw new Error("Lotes já finalizados. Confira o saldo e conclua a retomada com o valor original em /abastecer.");
+  if (!Number.isSafeInteger(perWallet) || perWallet <= costBuffer || remaining < reserve) {
+    const minimum = reserve + fee + (saved ? deficit : (costBuffer + 1) * keys.length);
+    throw new Error(`Saldo insuficiente para dividir. Parcela estimada: ${(Math.max(0, perWallet) / 1e9).toFixed(9)} SOL. Custos e reserva por carteira: ${(costBuffer / 1e9).toFixed(9)} SOL. Piso técnico na master: ${(minimum / 1e9).toFixed(9)} SOL. Nenhum envio.`);
+  }
+  if (perWallet > 500_000_000) throw new Error("Divisão acima do limite de 0,5 SOL por carteira.");
+  return { keys, plan, balance, fee, reserve, deficit, perWallet, remaining, costBuffer };
+}
+
+export function confirmSplit(split: Split, signal: AbortSignal) {
+  return runFunding(split.perWallet / LAMPORTS_PER_SOL, LIVE, signal, split);
+}
+
+async function runFunding(perWallet: number, live: boolean, signal?: AbortSignal, split?: Split) {
   const address = requireMasterAddress();
   const funding = live ? requireMaster() : { publicKey: address };
   if (!funding.publicKey.equals(address)) throw new Error("A chave configurada não corresponde à master cadastrada");
-  const farm = loadFarm(CFG.wallets).slice(0, walletLimit).map((k) => k.publicKey);
+  const farm = split ? operational().map(k => new PublicKey(k))
+    : loadFarm(CFG.wallets).slice(0, walletLimit).map((k) => k.publicKey);
+  if (split && (JSON.stringify(farm.map(k => k.toBase58())) !== JSON.stringify(split.keys)
+    || split.plan !== getSetting("active_master_distribution"))) throw new Error("Plano alterado. Use /dividir novamente.");
   let quote: FundQuote = { balance: 0, deficit: 0, fee: 0, reserve: 0 };
   const signatures: string[] = [];
   if (live) await begin();
@@ -327,7 +370,12 @@ async function runFunding(perWallet: number, live: boolean, signal?: AbortSignal
     live, signal, equalCredits: true,
     targetLamports: Math.round(perWallet * LAMPORTS_PER_SOL),
     reserveLamports: Math.round(CFG.reserveTotal * LAMPORTS_PER_SOL),
-    onQuote: (q) => { quote = q; },
+    onQuote: (q) => {
+      if (split && (q.balance !== split.balance || q.fee !== split.fee || q.deficit !== split.deficit || q.reserve !== split.reserve)) {
+        throw new Error("Saldo ou taxa mudou. Use /dividir novamente.");
+      }
+      quote = q;
+    },
     onFinalized: (sig) => { signatures.push(sig); },
   });
   const sol = (n: number) => n / LAMPORTS_PER_SOL;
